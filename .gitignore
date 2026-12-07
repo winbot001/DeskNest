@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.agent-progress/
+build/
+dist/
+*.spec.bak
+*.spec
+.smoke-*/
+.packaged-*/
+.drag-source/
+*.lnk
+.move-type/
+pip-*/
+DeskNestData/
+*.log
