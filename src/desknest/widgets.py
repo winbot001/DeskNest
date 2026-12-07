@@ -5,8 +5,8 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal, Property, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap, QAction
+from PySide6.QtCore import QElapsedTimer, QEvent, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal, Property
+from PySide6.QtGui import QAction, QCursor, QColor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -116,6 +116,9 @@ def _tool_icon(kind: str, normal: str = theme.TEXT_SECONDARY, checked: str = the
 ICON_SIZE_MIN = 32
 ICON_SIZE_MAX = 128
 MAX_HOVER_SCALE = 1.5
+HOVER_SPRING_STIFFNESS = 260.0
+HOVER_SPRING_DAMPING = 23.0
+HOVER_WAVE_RADIUS_FACTOR = 1.06
 
 
 def clamp_icon_size(value: int) -> int:
@@ -127,7 +130,10 @@ def _tile_metrics(icon_px: int) -> tuple[int, int, int, int]:
     max_icon = int(round(icon_px * MAX_HOVER_SCALE))
     icon_bottom = max_icon + 2
     label_top = icon_bottom + 4
-    width = max(112, max_icon + 20)
+    # Reserve only the actual enlarged icon plus a narrow optical gutter. The
+    # grid uses a small negative gap so adjacent maximum-size icons still do not
+    # overlap while the resting icons read as one compact Dock row.
+    width = max(76, max_icon + 12)
     height = label_top + 34
     return width, height, icon_bottom, label_top
 
@@ -173,8 +179,8 @@ class TitleBar(QWidget):
         self.setFixedHeight(56)
         self._drag_offset: QPoint | None = None
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(18, 8, 14, 6)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 7, 12, 5)
+        layout.setSpacing(8)
 
         logo = QLabel()
         logo.setPixmap(icon.pixmap(24, 24))
@@ -190,15 +196,17 @@ class TitleBar(QWidget):
 
         self.count_label = QLabel("0 个图标")
         self.count_label.setStyleSheet(
-            f"color: {theme.TEXT_SECONDARY}; font-size: 14px; font-weight: 500;"
+            f"color: {theme.TEXT_SECONDARY}; font-size: 13px; font-weight: 500;"
         )
         layout.addWidget(self.count_label)
         layout.addStretch(1)
 
         button_style = (
-            "QToolButton { border: 0; border-radius: 15px; background: transparent; padding: 0; }"
-            "QToolButton:hover { background: rgba(255,255,255,0.08); }"
-            "QToolButton:pressed { background: rgba(255,255,255,0.13); }"
+            "QToolButton { border: 1px solid transparent; border-radius: 8px;"
+            " background: transparent; padding: 0; }"
+            "QToolButton:hover { background: rgba(255,255,255,0.065);"
+            " border-color: rgba(255,255,255,0.045); }"
+            "QToolButton:pressed { background: rgba(255,255,255,0.11); }"
         )
 
         self.sidebar_button = QToolButton()
@@ -255,7 +263,11 @@ class TitleBar(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(255, 255, 255, 20), 1))
+        # A single inset highlight plus one hairline gives the chrome a precise
+        # matte edge without drawing a full window outline.
+        painter.setPen(QPen(theme.qcolor(theme.INNER_HIGHLIGHT), 1))
+        painter.drawLine(14, 0, max(14, self.width() - 14), 0)
+        painter.setPen(QPen(theme.qcolor(theme.SEPARATOR_STRONG), 1))
         painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
         painter.end()
 
@@ -354,6 +366,8 @@ class IconTile(QWidget):
         self.selected = False
         self._hovered = False
         self._scale = 1.0
+        self._target_scale = 1.0
+        self._scale_velocity = 0.0
         self._press_pos: QPoint | None = None
         self._suppress_click = False
         self._apply_size()
@@ -365,9 +379,6 @@ class IconTile(QWidget):
         elif item.original_path:
             tooltip += f"\n{item.original_path}"
         self.setToolTip(tooltip)
-        self._animation = QPropertyAnimation(self, b"scale", self)
-        self._animation.setDuration(180)
-        self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
 
     def _apply_size(self) -> None:
         width, height, self._icon_bottom, self._label_top = _tile_metrics(self._icon_px)
@@ -387,18 +398,48 @@ class IconTile(QWidget):
 
     def set_scale(self, value: float) -> None:
         self._scale = max(1.0, min(MAX_HOVER_SCALE, float(value)))
+        self._scale_velocity = 0.0
         self.update()
 
     scale = Property(float, get_scale, set_scale)
 
     def set_target_scale(self, value: float) -> None:
-        value = max(1.0, min(MAX_HOVER_SCALE, value))
-        if abs(value - self._scale) < 0.005 and self._animation.state() == QPropertyAnimation.State.Stopped:
-            return
-        self._animation.stop()
-        self._animation.setStartValue(self._scale)
-        self._animation.setEndValue(value)
-        self._animation.start()
+        self._target_scale = max(1.0, min(MAX_HOVER_SCALE, float(value)))
+
+    def advance_scale(self, elapsed_seconds: float) -> bool:
+        """Advance a lightly damped spring and report whether it still moves."""
+        dt = max(0.001, min(0.05, float(elapsed_seconds)))
+        substeps = max(1, min(5, int(math.ceil(dt / (1.0 / 120.0)))))
+        step = dt / substeps
+        for _ in range(substeps):
+            acceleration = (
+                (self._target_scale - self._scale) * HOVER_SPRING_STIFFNESS
+                - self._scale_velocity * HOVER_SPRING_DAMPING
+            )
+            self._scale_velocity += acceleration * step
+            self._scale += self._scale_velocity * step
+            if self._scale < 1.0:
+                self._scale = 1.0
+                self._scale_velocity = max(0.0, self._scale_velocity)
+            elif self._scale > MAX_HOVER_SCALE:
+                self._scale = MAX_HOVER_SCALE
+                self._scale_velocity = min(0.0, self._scale_velocity)
+
+        settled = (
+            abs(self._target_scale - self._scale) < 0.0008
+            and abs(self._scale_velocity) < 0.015
+        )
+        if settled:
+            self._scale = self._target_scale
+            self._scale_velocity = 0.0
+        self.update()
+        return not settled
+
+    def reset_scale(self) -> None:
+        self._scale = 1.0
+        self._target_scale = 1.0
+        self._scale_velocity = 0.0
+        self.update()
 
     def set_selected(self, selected: bool) -> None:
         if self.selected != selected:
@@ -607,12 +648,12 @@ class CategoryButton(QPushButton):
         self.setChecked(selected)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAcceptDrops(True)
-        self.setFixedHeight(40)
+        self.setFixedHeight(38)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 0, 10, 0)
-        layout.setSpacing(9)
+        layout.setContentsMargins(9, 0, 9, 0)
+        layout.setSpacing(8)
 
         self._display_color = theme.category_display_color(category.id, category.color)
         self.glyph = CategoryGlyph(category.id, self._display_color)
@@ -654,7 +695,7 @@ class CategoryButton(QPushButton):
         return (
             "QPushButton {"
             f" background: {background}; border: {border};"
-            " border-radius: 10px; padding: 0; text-align: left;"
+            " border-radius: 8px; padding: 0; text-align: left;"
             " }"
             f"QPushButton:hover {{ background: {hover}; }}"
             f"QPushButton:pressed {{ background: {theme.ACCENT_FILL_STRONG}; }}"
@@ -663,8 +704,8 @@ class CategoryButton(QPushButton):
     def _refresh_style(self) -> None:
         selected = self.isChecked()
         self.setStyleSheet(self._style(selected))
-        name_color = theme.TEXT_PRIMARY if selected else "#C7C7CC"
-        count_color = "#E5E5EA" if selected else theme.TEXT_SECONDARY
+        name_color = theme.TEXT_PRIMARY if selected else "#C9C9CE"
+        count_color = theme.TEXT_SECONDARY
         self.name_label.setStyleSheet(f"color: {name_color}; background: transparent;")
         self.count_label.setStyleSheet(f"color: {count_color}; background: transparent;")
         self.glyph.set_color(theme.TEXT_PRIMARY if selected else self._display_color)
@@ -735,8 +776,8 @@ class CategoryBar(QScrollArea):
         self.content = QWidget()
         self.content.setStyleSheet("background: transparent;")
         self.layout = QVBoxLayout(self.content)
-        self.layout.setContentsMargins(10, 12, 10, 10)
-        self.layout.setSpacing(4)
+        self.layout.setContentsMargins(8, 12, 8, 10)
+        self.layout.setSpacing(2)
         self.setWidget(self.content)
 
     def set_categories(self, categories: list[Category], counts: dict[str, int], current_id: str) -> None:
@@ -746,8 +787,8 @@ class CategoryBar(QScrollArea):
                 item.widget().deleteLater()
         section = QLabel("分类")
         section.setStyleSheet(
-            f"color: {theme.TEXT_TERTIARY}; font-size: 14px; font-weight: 600;"
-            " padding: 2px 8px 4px 8px; background: transparent;"
+            f"color: {theme.TEXT_TERTIARY}; font-size: 12px; font-weight: 600;"
+            " padding: 2px 9px 5px 9px; background: transparent;"
         )
         self.layout.addWidget(section)
         for category in sorted(categories, key=lambda value: value.order):
@@ -762,13 +803,14 @@ class CategoryBar(QScrollArea):
         add_button.setText("＋  新建分类")
         add_button.setToolTip("新建分类")
         add_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        add_button.setFixedHeight(40)
+        add_button.setFixedHeight(38)
         add_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         add_button.setStyleSheet(
-            "QToolButton { border: 0; border-radius: 10px;"
-            f" color: {theme.TEXT_SECONDARY}; font-size: 14px; font-weight: 500;"
-            " background: transparent; text-align: left; padding-left: 10px; }"
-            f"QToolButton:hover {{ color: {theme.ACCENT}; background: {theme.ACCENT_FILL}; }}"
+            "QToolButton { border: 1px solid transparent; border-radius: 8px;"
+            f" color: {theme.TEXT_TERTIARY}; font-size: 13px; font-weight: 500;"
+            " background: transparent; text-align: left; padding-left: 9px; }"
+            f"QToolButton:hover {{ color: {theme.TEXT_PRIMARY}; background: {theme.HOVER};"
+            " border-color: rgba(255,255,255,0.045); }"
             f"QToolButton:pressed {{ background: {theme.ACCENT_FILL_STRONG}; }}"
         )
         add_button.clicked.connect(self.add_requested)
@@ -800,11 +842,19 @@ class IconGridView(QWidget):
         self._drag_active = False
         self._drop_index = -1
         self.setAcceptDrops(True)
+        self.setMouseTracking(True)
         self.setStyleSheet("background: transparent;")
-        self.flow = FlowLayout(self, margin=12, spacing=4)
+        self.flow = FlowLayout(self, margin=8, spacing=-4)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+        self._hover_clock = QElapsedTimer()
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(16)
+        self._hover_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._hover_timer.timeout.connect(self._advance_hover_animation)
 
     def set_items(self, items: list[DockItem], category_id: str, selected_ids: set[str]) -> None:
+        self._hover_timer.stop()
+        self._hover_clock.invalidate()
         self.current_category_id = category_id
         self.items = items
         while self.flow.count():
@@ -826,6 +876,7 @@ class IconGridView(QWidget):
         self._drag_active = False
         self._drop_index = -1
         for tile in self.tiles.values():
+            tile.reset_scale()
             tile.show()
         self.flow.invalidate()
         self.flow.activate()
@@ -865,23 +916,72 @@ class IconGridView(QWidget):
             self._hovered_id = item_id
         elif self._hovered_id == item_id:
             self._hovered_id = ""
-        anchor = self.tiles.get(self._hovered_id)
-        if not anchor:
+
+        self._hover_clock.restart()
+        self._update_hover_targets()
+        if not self._hover_timer.isActive():
+            self._hover_timer.start()
+
+    def _update_hover_targets(self, position: QPointF | None = None) -> None:
+        """Map pointer distance to a same-row Dock wave.
+
+        Pointer movement is sampled continuously while a tile is hovered. Each
+        icon then follows its own spring target, producing a trailing wave rather
+        than launching one fixed 2D distance animation.
+        """
+        if not self.tiles:
+            return
+
+        pointer = QPointF(position) if position is not None else QPointF(
+            self.mapFromGlobal(QCursor.pos())
+        )
+        anchor = None
+        if position is not None:
+            anchor = next(
+                (tile for tile in self.tiles.values() if tile.geometry().contains(pointer.toPoint())),
+                None,
+            )
+        if anchor is None:
+            anchor = self.tiles.get(self._hovered_id)
+
+        if anchor is None:
             for tile in self.tiles.values():
                 tile.set_target_scale(1.0)
             return
-        anchor_center = anchor.geometry().center()
+
+        in_grid = self.rect().contains(pointer.toPoint())
+        if not in_grid:
+            pointer = QPointF(anchor.geometry().center())
+
+        row_top = anchor.geometry().top()
+        radius = max(78.0, float(anchor.width()) * HOVER_WAVE_RADIUS_FACTOR)
         for tile in self.tiles.values():
-            if tile is anchor:
-                tile.set_target_scale(MAX_HOVER_SCALE)
-                continue
-            center = tile.geometry().center()
-            distance = math.hypot(center.x() - anchor_center.x(), center.y() - anchor_center.y())
-            if distance < 260:
-                influence = 1.0 - distance / 260.0
-                tile.set_target_scale(1.0 + (MAX_HOVER_SCALE - 1.0) * (influence ** 1.6))
-            else:
+            same_row = abs(tile.geometry().top() - row_top) <= 1
+            if not same_row:
                 tile.set_target_scale(1.0)
+                continue
+            horizontal_distance = abs(tile.geometry().center().x() - pointer.x())
+            influence = math.exp(-0.5 * (horizontal_distance / radius) ** 2)
+            tile.set_target_scale(1.0 + (MAX_HOVER_SCALE - 1.0) * influence)
+
+    def _advance_hover_animation(self) -> None:
+        elapsed = 1.0 / 60.0
+        if self._hover_clock.isValid():
+            elapsed = self._hover_clock.restart() / 1000.0
+        else:
+            self._hover_clock.start()
+
+        if self._hovered_id:
+            self._update_hover_targets()
+        else:
+            for tile in self.tiles.values():
+                tile.set_target_scale(1.0)
+
+        moving = False
+        for tile in self.tiles.values():
+            moving = tile.advance_scale(elapsed) or moving
+        if not self._hovered_id and not moving:
+            self._hover_timer.stop()
 
     def drop_insert_index(self, position: QPoint) -> int:
         if not self.items:
@@ -899,6 +999,10 @@ class IconGridView(QWidget):
 
     def _set_drag_state(self, active: bool, position: QPoint | None = None) -> None:
         self._drag_active = bool(active)
+        if active:
+            self._hovered_id = ""
+            for tile in self.tiles.values():
+                tile.set_target_scale(1.0)
         self._drop_index = self.drop_insert_index(position) if active and position is not None else -1
         self.update()
 

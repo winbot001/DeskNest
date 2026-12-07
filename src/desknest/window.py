@@ -39,6 +39,9 @@ from .widgets import (
 )
 
 
+WINDOW_CORNER_RADIUS = 24.0
+
+
 @dataclass
 class DragSession:
     item_ids: list[str]
@@ -162,6 +165,7 @@ class DockWindow(QWidget):
         self.setAcceptDrops(True)
         self.resize(self.state.window.width, self.state.window.height)
         self._apply_window_flags(self.state.window.topmost)
+        self._matte_texture = self._build_matte_texture()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -175,8 +179,8 @@ class DockWindow(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet(
             "QScrollArea { background: transparent; border: 0; }"
-            "QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 2px; }"
-            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.20); border-radius: 5px; min-height: 30px; }"
+            "QScrollBar:vertical { background: transparent; width: 7px; margin: 4px 2px; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.16); border-radius: 4px; min-height: 30px; }"
             f"QScrollBar::handle:vertical:hover {{ background: {theme.ACCENT_HOVER}; }}"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
@@ -711,8 +715,30 @@ class DockWindow(QWidget):
 
     def _apply_rounded_mask(self) -> None:
         path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), 20, 20)
+        path.addRoundedRect(
+            QRectF(self.rect()),
+            WINDOW_CORNER_RADIUS,
+            WINDOW_CORNER_RADIUS,
+        )
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+    @staticmethod
+    def _build_matte_texture() -> QPixmap:
+        """Build a barely visible fixed grain so large surfaces feel matte."""
+        pixmap = QPixmap(64, 64)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        for y in range(64):
+            for x in range(64):
+                token = (x * 73 + y * 151 + x * y * 17) & 255
+                if token < 18:
+                    painter.setPen(QColor(255, 255, 255, 3))
+                    painter.drawPoint(x, y)
+                elif token > 238:
+                    painter.setPen(QColor(0, 0, 0, 5))
+                    painter.drawPoint(x, y)
+        painter.end()
+        return pixmap
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -720,21 +746,66 @@ class DockWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         rect = QRectF(self.rect())
         clip = QPainterPath()
-        clip.addRoundedRect(rect, 24, 24)
+        clip.addRoundedRect(rect, WINDOW_CORNER_RADIUS, WINDOW_CORNER_RADIUS)
         painter.setClipPath(clip)
-        gradient = QLinearGradient(0, 0, 0, self.height())
-        gradient.setColorAt(0.0, QColor(theme.WINDOW_TOP))
-        gradient.setColorAt(1.0, QColor(theme.WINDOW_BOTTOM))
-        painter.setBrush(gradient)
+
+        window_gradient = QLinearGradient(0, 0, 0, self.height())
+        window_gradient.setColorAt(0.0, QColor(theme.WINDOW_TOP))
+        window_gradient.setColorAt(1.0, QColor(theme.WINDOW_BOTTOM))
+        painter.setBrush(window_gradient)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRect(rect)
-        if self.height() > self.title_bar.height() and not self._sidebar_collapsed:
-            sidebar_width = self.category_bar.width() or self.state.window.sidebar_width
-            painter.fillRect(
-                QRectF(0, self.title_bar.height(), sidebar_width, self.height() - self.title_bar.height()),
-                QColor(theme.SIDEBAR),
+
+        title_height = float(self.title_bar.height())
+        sidebar_width = float(self.category_bar.width() or self.state.window.sidebar_width)
+        content_left = 0.0 if self._sidebar_collapsed else sidebar_width
+        if self.height() > title_height:
+            if not self._sidebar_collapsed:
+                painter.fillRect(
+                    QRectF(0, title_height, sidebar_width, self.height() - title_height),
+                    QColor(theme.SIDEBAR),
+                )
+            content_rect = QRectF(
+                content_left,
+                title_height,
+                max(0.0, self.width() - content_left),
+                self.height() - title_height,
             )
-        painter.fillRect(QRectF(0, 0, self.width(), self.title_bar.height()), QColor(theme.TOOLBAR))
+            content_gradient = QLinearGradient(
+                content_rect.left(), content_rect.top(),
+                content_rect.left(), content_rect.bottom(),
+            )
+            content_gradient.setColorAt(0.0, QColor(theme.CONTENT_TOP))
+            content_gradient.setColorAt(0.55, QColor(theme.CONTENT))
+            content_gradient.setColorAt(1.0, QColor(theme.CONTENT_BOTTOM))
+            painter.fillRect(content_rect, content_gradient)
+
+        toolbar_gradient = QLinearGradient(0, 0, 0, title_height)
+        toolbar_gradient.setColorAt(0.0, QColor(theme.TOOLBAR_TOP))
+        toolbar_gradient.setColorAt(1.0, QColor(theme.TOOLBAR_BOTTOM))
+        painter.fillRect(QRectF(0, 0, self.width(), title_height), toolbar_gradient)
+
+        # Fixed low-alpha grain: visible as surface texture, never as noise over
+        # icon artwork or labels.
+        if not self._matte_texture.isNull():
+            painter.drawTiledPixmap(rect.toRect(), self._matte_texture)
+
+        painter.setPen(QPen(theme.qcolor(theme.INNER_HIGHLIGHT), 1))
+        painter.drawLine(QPointF(14, 0.5), QPointF(max(14.0, self.width() - 14), 0.5))
+        painter.setPen(QPen(theme.qcolor(theme.SEPARATOR_STRONG), 1))
+        painter.drawLine(
+            QPointF(0, title_height - 0.5),
+            QPointF(self.width(), title_height - 0.5),
+        )
+
+        bottom_shade = QLinearGradient(0, self.height() - 22, 0, self.height())
+        bottom_shade.setColorAt(0.0, QColor(0, 0, 0, 0))
+        bottom_shade.setColorAt(1.0, QColor(0, 0, 0, 18))
+        painter.fillRect(
+            QRectF(0, max(title_height, self.height() - 22), self.width(), 22),
+            bottom_shade,
+        )
+
         if self._auto_hide_hidden:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.qcolor(theme.ACCENT, 190))

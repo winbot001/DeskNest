@@ -155,6 +155,57 @@ class UiSmokeTests(unittest.TestCase):
                 window.deleteLater()
                 self.app.processEvents()
 
+    def test_dock_wave_is_horizontal_row_only_and_compact(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = AppStore(root / "data")
+            vault = VaultService(store)
+            provider = IconProvider(store, vault)
+            window = DockWindow(store, vault, provider, create_app_icon())
+            try:
+                window.grid.set_icon_size(48)
+                window.resize(720, 480)
+                window.show()
+                self.app.processEvents()
+                category_id = store.state.categories[0].id
+                for index in range(12):
+                    source = root / f"wave-{index:02d}.txt"
+                    source.write_text(str(index), encoding="utf-8")
+                    vault.import_paths([source], category_id)
+                window.refresh()
+                self.app.processEvents()
+
+                rows: dict[int, list] = {}
+                for tile in window.grid.tiles.values():
+                    rows.setdefault(tile.geometry().top(), []).append(tile)
+                ordered_rows = [rows[key] for key in sorted(rows)]
+                self.assertGreaterEqual(len(ordered_rows), 2)
+                first_row = ordered_rows[0]
+                second_row = ordered_rows[1]
+                anchor = first_row[0]
+                self.assertEqual(anchor.width(), 84)
+                self.assertEqual(window.grid.flow._spacing, -4)
+
+                pointer = QPointF(anchor.geometry().center())
+                window.grid._hovered_id = anchor.item.id
+                window.grid._update_hover_targets(pointer)
+                self.assertGreater(anchor._target_scale, 1.4)
+                self.assertTrue(any(tile._target_scale > 1.0 for tile in first_row[1:]))
+                for tile in second_row:
+                    self.assertAlmostEqual(tile._target_scale, 1.0)
+
+                if len(first_row) > 1:
+                    center_gap = (
+                        first_row[1].geometry().center().x()
+                        - anchor.geometry().center().x()
+                    )
+                    self.assertLessEqual(center_gap, anchor.width())
+            finally:
+                window.set_quitting(True)
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
     def test_auto_hide_edge_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             store = AppStore(Path(temp) / "data")
