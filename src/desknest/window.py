@@ -40,6 +40,10 @@ from .widgets import (
 
 
 WINDOW_CORNER_RADIUS = 24.0
+# Minimum window size: the height stays just above one icon row so the box can
+# shrink shorter while folding still collapses it down to the title bar.
+WINDOW_MIN_WIDTH = 360
+WINDOW_MIN_HEIGHT = 160
 
 
 @dataclass
@@ -162,7 +166,7 @@ class DockWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
-        self.setMinimumSize(620, 240)
+        self.setMinimumSize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
         self.setAcceptDrops(True)
         self.resize(self.state.window.width, self.state.window.height)
         self._apply_window_flags(self.state.window.topmost)
@@ -433,6 +437,7 @@ class DockWindow(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._layout_resize_handles()
+        self._apply_rounded_mask()
         if not self._initializing and not self._folding and not self._collapsed:
             self._geometry_timer.start()
 
@@ -488,7 +493,7 @@ class DockWindow(QWidget):
     def collapse_to_titlebar(self) -> None:
         if self._folding or self._collapsed:
             return
-        self._expanded_height = max(240, self.height())
+        self._expanded_height = max(WINDOW_MIN_HEIGHT, self.height())
         self._collapsed = True
         self._folding = True
         self.title_bar.set_fold_state(True)
@@ -504,9 +509,9 @@ class DockWindow(QWidget):
         self._folding = True
         self.splitter.show()
         self.splitter.setEnabled(True)
-        self.setMinimumHeight(240)
+        self.setMinimumHeight(WINDOW_MIN_HEIGHT)
         self.title_bar.set_fold_state(False)
-        self._animate_height(max(240, self._expanded_height))
+        self._animate_height(max(WINDOW_MIN_HEIGHT, self._expanded_height))
 
     def _animate_height(self, height: int) -> None:
         start = self.geometry()
@@ -528,7 +533,7 @@ class DockWindow(QWidget):
             for handle in self._resize_handles:
                 handle.show()
                 handle.raise_()
-            self.setMinimumHeight(240)
+            self.setMinimumHeight(WINDOW_MIN_HEIGHT)
         self._schedule_auto_hide_check(500)
         self.update()
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QElapsedTimer, QEasingCurve, QEvent, QMimeData, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal, Property
-from PySide6.QtGui import QAction, QColor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QCursor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
     QGraphicsOpacityEffect,
@@ -119,6 +119,8 @@ ICON_SIZE_MAX = 128
 MAX_HOVER_SCALE = 1.5
 HOVER_SPRING_STIFFNESS = 260.0
 HOVER_SPRING_DAMPING = 23.0
+# How far from the cursor an icon still grows, as a multiple of icon size.
+HOVER_PROXIMITY = 2.0
 
 
 def clamp_icon_size(value: int) -> int:
@@ -465,6 +467,13 @@ class IconTile(QWidget):
             return
         self._icon_px = icon_size
         self._apply_size()
+
+    def icon_center(self) -> QPointF:
+        """Resting icon center in parent coordinates, for Dock-style proximity."""
+        return QPointF(
+            self.x() + self.width() / 2.0,
+            self.y() + self._icon_bottom - self._icon_px / 2.0,
+        )
 
     def get_scale(self) -> float:
         return self._scale
@@ -1126,6 +1135,7 @@ class IconGridView(QWidget):
         self.items: list[DockItem] = []
         self.tiles: dict[str, IconTile] = {}
         self._hovered_id = ""
+        self._cursor_pos = QPointF(-1.0, -1.0)
         self._drag_active = False
         self._drop_index = -1
         self.setAcceptDrops(True)
@@ -1209,20 +1219,44 @@ class IconGridView(QWidget):
         if not self._hover_timer.isActive():
             self._hover_timer.start()
 
-    def _update_hover_targets(self, position: QPointF | None = None) -> None:
-        """Scale only the hovered icon; tile geometry remains fixed."""
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover_clock.restart()
+        if not self._hover_timer.isActive():
+            self._hover_timer.start()
+        super().enterEvent(event)
+
+    def _update_hover_targets(self) -> None:
+        """Scale icons near the cursor Dock-style; tile geometry stays fixed."""
         if not self.tiles:
             return
-        hovered_id = self._hovered_id
-        if position is not None:
-            point = QPointF(position).toPoint()
-            hovered = next(
-                (tile for tile in self.tiles.values() if tile.geometry().contains(point)),
-                None,
-            )
-            hovered_id = hovered.item.id if hovered is not None else ""
+        cursor = self.mapFromGlobal(QCursor.pos())
+        if self.rect().contains(cursor):
+            self._cursor_pos = QPointF(cursor)
+        else:
+            self._cursor_pos = QPointF(-1.0, -1.0)
+
+        if self._cursor_pos.x() < 0:
+            for tile in self.tiles.values():
+                tile.set_target_scale(1.0)
+            return
+
+        radius = self.icon_size * HOVER_PROXIMITY
+        near: list[tuple[float, IconTile]] = []
         for tile in self.tiles.values():
-            tile.set_target_scale(MAX_HOVER_SCALE if tile.item.id == hovered_id else 1.0)
+            center = tile.icon_center()
+            distance = math.hypot(
+                center.x() - self._cursor_pos.x(),
+                center.y() - self._cursor_pos.y(),
+            )
+            if distance < radius:
+                near.append((distance, tile))
+            falloff = min(distance / radius, 1.0)
+            scale = 1.0 + (MAX_HOVER_SCALE - 1.0) * math.cos(falloff * math.pi / 2.0)
+            tile.set_target_scale(scale)
+
+        # Paint the nearest (largest) icons last so they stay on top.
+        for _, tile in sorted(near, key=lambda pair: pair[0], reverse=True):
+            tile.raise_()
 
     def _advance_hover_animation(self) -> None:
         elapsed = 1.0 / 60.0
@@ -1231,16 +1265,12 @@ class IconGridView(QWidget):
         else:
             self._hover_clock.start()
 
-        if self._hovered_id:
-            self._update_hover_targets()
-        else:
-            for tile in self.tiles.values():
-                tile.set_target_scale(1.0)
+        self._update_hover_targets()
 
         moving = False
         for tile in self.tiles.values():
             moving = tile.advance_scale(elapsed) or moving
-        if not self._hovered_id and not moving:
+        if self._cursor_pos.x() < 0 and not moving:
             self._hover_timer.stop()
 
     def drop_insert_index(self, position: QPoint) -> int:
