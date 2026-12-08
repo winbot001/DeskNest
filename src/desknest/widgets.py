@@ -5,10 +5,11 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, QEvent, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal, Property
-from PySide6.QtGui import QAction, QCursor, QColor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QElapsedTimer, QEasingCurve, QEvent, QMimeData, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal, Property
+from PySide6.QtGui import QAction, QColor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QGraphicsOpacityEffect,
     QApplication,
     QFrame,
     QHBoxLayout,
@@ -118,7 +119,6 @@ ICON_SIZE_MAX = 128
 MAX_HOVER_SCALE = 1.5
 HOVER_SPRING_STIFFNESS = 260.0
 HOVER_SPRING_DAMPING = 23.0
-HOVER_WAVE_RADIUS_FACTOR = 1.06
 
 
 def clamp_icon_size(value: int) -> int:
@@ -166,6 +166,78 @@ def _label_lines(text: str, metrics: QFontMetrics, width: int) -> list[str]:
     return [first, metrics.elidedText(rest, Qt.TextElideMode.ElideMiddle, width)]
 
 
+def _resize_cursor(edges: Qt.Edge) -> Qt.CursorShape:
+    horizontal = bool(edges & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge))
+    vertical = bool(edges & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge))
+    if horizontal and vertical:
+        descending = edges & (Qt.Edge.LeftEdge | Qt.Edge.TopEdge) == (
+            Qt.Edge.LeftEdge | Qt.Edge.TopEdge
+        ) or edges & (Qt.Edge.RightEdge | Qt.Edge.BottomEdge) == (
+            Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+        )
+        return Qt.CursorShape.SizeFDiagCursor if descending else Qt.CursorShape.SizeBDiagCursor
+    if horizontal:
+        return Qt.CursorShape.SizeHorCursor
+    return Qt.CursorShape.SizeVerCursor
+
+
+class ResizeHandle(QWidget):
+    """Transparent window-edge grip so a frameless window can be resized.
+
+    The strip sits on top of the content only within a few pixels of an edge,
+    and resizes the top-level window while the left button is held.
+    """
+
+    def __init__(self, edges: Qt.Edge, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._edges = edges
+        self._start_global: QPoint | None = None
+        self._start_geometry = QRect()
+        self.setCursor(_resize_cursor(edges))
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        window = self.window()
+        if event.button() != Qt.MouseButton.LeftButton or window is None:
+            super().mousePressEvent(event)
+            return
+        self._start_global = event.globalPosition().toPoint()
+        self._start_geometry = window.geometry()
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        window = self.window()
+        if (
+            self._start_global is None
+            or window is None
+            or not event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            super().mouseMoveEvent(event)
+            return
+        delta = event.globalPosition().toPoint() - self._start_global
+        start = self._start_geometry
+        minimum = window.minimumSize()
+        left, top, right, bottom = start.left(), start.top(), start.right(), start.bottom()
+        if self._edges & Qt.Edge.LeftEdge:
+            left = min(left + delta.x(), right - minimum.width() + 1)
+        if self._edges & Qt.Edge.RightEdge:
+            right = max(right + delta.x(), left + minimum.width() - 1)
+        if self._edges & Qt.Edge.TopEdge:
+            top = min(top + delta.y(), bottom - minimum.height() + 1)
+        if self._edges & Qt.Edge.BottomEdge:
+            bottom = max(bottom + delta.y(), top + minimum.height() - 1)
+        window.setGeometry(QRect(QPoint(left, top), QPoint(right, bottom)))
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start_global = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class TitleBar(QWidget):
     fold_requested = Signal()
     minimize_requested = Signal()
@@ -176,27 +248,28 @@ class TitleBar(QWidget):
 
     def __init__(self, icon: QIcon, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedHeight(56)
+        self.setFixedHeight(theme.TITLEBAR_HEIGHT)
         self._drag_offset: QPoint | None = None
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 7, 12, 5)
-        layout.setSpacing(8)
+        # Top margin leaves the window's top resize strip clear of the buttons.
+        layout.setContentsMargins(12, 6, 8, 6)
+        layout.setSpacing(6)
 
         logo = QLabel()
-        logo.setPixmap(icon.pixmap(24, 24))
-        logo.setFixedSize(24, 24)
+        logo.setPixmap(icon.pixmap(18, 18))
+        logo.setFixedSize(18, 18)
         layout.addWidget(logo)
 
         self.title_label = QLabel("常用")
         self.title_label.setObjectName("titleLabel")
         self.title_label.setStyleSheet(
-            f"QWidget#titleLabel {{ color: {theme.TEXT_PRIMARY}; font-size: 15px; font-weight: 600; }}"
+            f"QWidget#titleLabel {{ color: {theme.TEXT_PRIMARY}; font-size: 14px; font-weight: 600; }}"
         )
         layout.addWidget(self.title_label)
 
         self.count_label = QLabel("0 个图标")
         self.count_label.setStyleSheet(
-            f"color: {theme.TEXT_SECONDARY}; font-size: 13px; font-weight: 500;"
+            f"color: {theme.TEXT_SECONDARY}; font-size: 12px; font-weight: 500;"
         )
         layout.addWidget(self.count_label)
         layout.addStretch(1)
@@ -213,11 +286,11 @@ class TitleBar(QWidget):
         self.sidebar_button.setIcon(
             _tool_icon("chevron_left", normal=theme.TEXT_SECONDARY, checked=theme.ACCENT)
         )
-        self.sidebar_button.setIconSize(QSize(16, 16))
+        self.sidebar_button.setIconSize(QSize(15, 15))
         self.sidebar_button.setToolTip("收起侧栏")
         self.sidebar_button.setAccessibleName("收起侧栏")
         self.sidebar_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sidebar_button.setFixedSize(28, 28)
+        self.sidebar_button.setFixedSize(24, 24)
         self.sidebar_button.setStyleSheet(button_style)
         self.sidebar_button.clicked.connect(self.sidebar_toggled)
         layout.insertWidget(0, self.sidebar_button)
@@ -225,12 +298,12 @@ class TitleBar(QWidget):
 
         self.pin_button = QToolButton()
         self.pin_button.setIcon(_tool_icon("pin"))
-        self.pin_button.setIconSize(QSize(18, 18))
+        self.pin_button.setIconSize(QSize(16, 16))
         self.pin_button.setToolTip("始终置顶")
         self.pin_button.setAccessibleName("始终置顶")
         self.pin_button.setCheckable(True)
         self.pin_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pin_button.setFixedSize(30, 30)
+        self.pin_button.setFixedSize(24, 24)
         self.pin_button.setStyleSheet(
             button_style
             + f"QToolButton:checked {{ background: {theme.ACCENT_FILL}; }}"
@@ -240,22 +313,22 @@ class TitleBar(QWidget):
 
         self.minimize_button = QToolButton()
         self.minimize_button.setIcon(_tool_icon("minimize"))
-        self.minimize_button.setIconSize(QSize(18, 18))
+        self.minimize_button.setIconSize(QSize(16, 16))
         self.minimize_button.setToolTip("最小化")
         self.minimize_button.setAccessibleName("最小化")
         self.minimize_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.minimize_button.setFixedSize(30, 30)
+        self.minimize_button.setFixedSize(24, 24)
         self.minimize_button.setStyleSheet(button_style)
         self.minimize_button.clicked.connect(self.minimize_requested)
         layout.addWidget(self.minimize_button)
 
         self.hide_button = QToolButton()
         self.hide_button.setIcon(_tool_icon("chevron_down", normal=theme.TEXT_SECONDARY, checked=theme.DANGER))
-        self.hide_button.setIconSize(QSize(18, 18))
+        self.hide_button.setIconSize(QSize(16, 16))
         self.hide_button.setToolTip("折叠桌匣")
         self.hide_button.setAccessibleName("折叠桌匣")
         self.hide_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.hide_button.setFixedSize(30, 30)
+        self.hide_button.setFixedSize(24, 24)
         self.hide_button.setStyleSheet(button_style)
         self.hide_button.clicked.connect(self.fold_requested)
         layout.addWidget(self.hide_button)
@@ -522,7 +595,7 @@ class IconTile(QWidget):
         painter.drawRoundedRect(shadow, 12 * scale, 12 * scale)
         pixmap = self._icon_pixmap
         if not pixmap.isNull():
-            painter.drawPixmap(icon_rect.toRect(), pixmap)
+            painter.drawPixmap(icon_rect, pixmap, QRectF(pixmap.rect()))
 
         if self.item.missing:
             painter.setBrush(QColor(10, 14, 20, 150))
@@ -549,6 +622,11 @@ class IconTile(QWidget):
                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
                 label,
             )
+        if self.item.pinned:
+            dot = QRectF(11, 12, 8, 8)
+            painter.setBrush(theme.qcolor(theme.ACCENT, 235))
+            painter.setPen(QPen(QColor(255, 255, 255, 90), 1))
+            painter.drawEllipse(dot)
         if self.item.source_retained:
             badge = QRectF(self.width() - 27, 13, 18, 18)
             painter.setBrush(theme.qcolor(theme.ACCENT, 210))
@@ -611,6 +689,14 @@ class CategoryGlyph(QWidget):
             painter.setBrush(self.color)
             painter.drawEllipse(QPointF(11.7, 8.6), 1.1, 1.1)
             painter.drawEllipse(QPointF(13.7, 10.5), 1.1, 1.1)
+        elif kind == "software":
+            painter.drawRoundedRect(QRectF(2.4, 3.2, 13.2, 11.6), 2.6, 2.6)
+            painter.drawLine(QPointF(2.4, 6.8), QPointF(15.6, 6.8))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.color)
+            for x in (4.6, 7.0, 9.4):
+                painter.drawEllipse(QPointF(x, 5.0), 0.75, 0.75)
+            painter.drawRoundedRect(QRectF(6.2, 9.4, 5.6, 3.4), 1.0, 1.0)
         elif kind == "files":
             path = QPainterPath()
             path.moveTo(2.5, 6.2)
@@ -622,6 +708,14 @@ class CategoryGlyph(QWidget):
             path.closeSubpath()
             painter.setBrush(theme.qcolor(self.color.name(), 55))
             painter.drawPath(path)
+        elif kind == "ai":
+            painter.drawLine(QPointF(9, 1.8), QPointF(9, 16.2))
+            painter.drawLine(QPointF(1.8, 9), QPointF(16.2, 9))
+            painter.drawLine(QPointF(3.8, 3.8), QPointF(14.2, 14.2))
+            painter.drawLine(QPointF(14.2, 3.8), QPointF(3.8, 14.2))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.color)
+            painter.drawEllipse(QPointF(9, 9), 2.1, 2.1)
         else:
             path = QPainterPath()
             path.moveTo(9, 2.2)
@@ -639,11 +733,24 @@ class CategoryButton(QPushButton):
     context_requested = Signal(str, QPoint)
     internal_drop_requested = Signal(str, object)
     external_drop_requested = Signal(str, object)
+    reorder_started = Signal(str, QPoint)
+    reorder_moved = Signal(str, QPoint)
+    reorder_finished = Signal(str, QPoint)
+
+    LONG_PRESS_MS = 450
 
     def __init__(self, category: Category, count: int, selected: bool, parent: QWidget | None = None) -> None:
         super().__init__("", parent)
         self.category = category
         self._drag_active = False
+        self._reorder_target = False
+        self._press_pos: QPoint | None = None
+        self._hold_activated = False
+        self._moved_before_hold = False
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(self.LONG_PRESS_MS)
+        self._hold_timer.timeout.connect(self._activate_reorder)
         self.setCheckable(True)
         self.setChecked(selected)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -682,7 +789,10 @@ class CategoryButton(QPushButton):
         self.clicked.connect(lambda: self.selected_requested.emit(self.category.id))
 
     def _style(self, selected: bool) -> str:
-        if self._drag_active:
+        if self._reorder_target:
+            background = theme.ACCENT_FILL_STRONG
+            border = f"1px dashed {theme.ACCENT}"
+        elif self._drag_active:
             background = theme.ACCENT_FILL_STRONG
             border = f"1px dashed {theme.ACCENT}"
         elif selected:
@@ -716,6 +826,61 @@ class CategoryButton(QPushButton):
             return
         self._drag_active = active
         self._refresh_style()
+
+    def set_reorder_target(self, active: bool) -> None:
+        active = bool(active)
+        if self._reorder_target == active:
+            return
+        self._reorder_target = active
+        self._refresh_style()
+
+    def _activate_reorder(self) -> None:
+        if self._press_pos is None:
+            return
+        self._hold_activated = True
+        self.setDown(False)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        grab_point = self._press_pos or self.rect().center()
+        self.reorder_started.emit(self.category.id, self.mapToGlobal(grab_point))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+            self._hold_activated = False
+            self._moved_before_hold = False
+            self.setDown(True)
+            self._hold_timer.start()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            if not self._hold_activated:
+                distance = (event.position().toPoint() - self._press_pos).manhattanLength()
+                if distance >= QApplication.startDragDistance():
+                    self._hold_timer.stop()
+                    self._moved_before_hold = True
+            else:
+                self.reorder_moved.emit(self.category.id, event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
+            self._hold_timer.stop()
+            if self._hold_activated:
+                self.reorder_finished.emit(self.category.id, event.globalPosition().toPoint())
+            elif not self._moved_before_hold and self.rect().contains(event.position().toPoint()):
+                self.selected_requested.emit(self.category.id)
+            self._press_pos = None
+            self.setDown(False)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._hold_activated = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         has_local_url = event.mimeData().hasUrls() and any(
@@ -763,6 +928,7 @@ class CategoryBar(QScrollArea):
     context_requested = Signal(str, QPoint)
     internal_drop_requested = Signal(str, object)
     external_drop_requested = Signal(str, object)
+    reorder_requested = Signal(str, int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -779,9 +945,126 @@ class CategoryBar(QScrollArea):
         self.layout.setContentsMargins(8, 12, 8, 10)
         self.layout.setSpacing(2)
         self.setWidget(self.content)
+        self._category_buttons: list[CategoryButton] = []
+        self._reorder_source = ""
+        self._reorder_target_index = -1
+        self._reorder_ghost: QLabel | None = None
+        self._reorder_source_button: CategoryButton | None = None
+        self._reorder_grab_offset = QPoint()
+        self._reorder_pointer = QPoint()
+        self._reorder_animation: QPropertyAnimation | None = None
+
+    def _start_category_reorder(self, category_id: str, global_pos: QPoint) -> None:
+        source = next((button for button in self._category_buttons if button.category.id == category_id), None)
+        if source is None:
+            return
+        self._reorder_source = category_id
+        self._reorder_target_index = next(
+            (index for index, button in enumerate(self._category_buttons) if button is source), -1
+        )
+        self._reorder_source_button = source
+        self._reorder_grab_offset = source.mapFromGlobal(global_pos)
+        self._reorder_pointer = QPoint(global_pos)
+        effect = QGraphicsOpacityEffect(source)
+        effect.setOpacity(0.28)
+        source.setGraphicsEffect(effect)
+        ghost = QLabel(self.content)
+        ghost.setPixmap(source.grab())
+        ghost.setFixedSize(source.size())
+        ghost.setStyleSheet(
+            f"background: {theme.SIDEBAR_RAISED}; border: 1px solid {theme.ACCENT};"
+            " border-radius: 9px;"
+        )
+        ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._reorder_ghost = ghost
+        start = QRect(source.geometry())
+        lift_size = QSize(start.width() + 10, start.height() + 6)
+        lifted = QRect(start.center().x() - lift_size.width() // 2,
+                       start.center().y() - lift_size.height() // 2,
+                       lift_size.width(), lift_size.height())
+        ghost.setGeometry(start)
+        ghost.show()
+        ghost.raise_()
+        self._reorder_animation = QPropertyAnimation(ghost, b"geometry", self)
+        self._reorder_animation.setDuration(130)
+        self._reorder_animation.setStartValue(start)
+        self._reorder_animation.setEndValue(lifted)
+        self._reorder_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._reorder_animation.start()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self._update_category_reorder(category_id, global_pos)
+
+    def _update_category_reorder(self, _category_id: str, global_pos: QPoint) -> None:
+        if not self._reorder_source:
+            return
+        if global_pos != self._reorder_pointer:
+            self._reorder_pointer = QPoint(global_pos)
+            if self._reorder_animation is not None:
+                self._reorder_animation.stop()
+        if self._reorder_ghost is not None:
+            self._reorder_ghost.move(
+                self.content.mapFromGlobal(global_pos) - self._reorder_grab_offset
+            )
+            self._reorder_ghost.raise_()
+        ordered = sorted(self._category_buttons, key=lambda button: button.category.order)
+        local_y = self.content.mapFromGlobal(global_pos).y()
+        target_index = len(ordered)
+        for index, button in enumerate(ordered):
+            midpoint = button.y() + button.height() / 2
+            if local_y < midpoint:
+                target_index = index
+                break
+        self._reorder_target_index = target_index
+        for index, button in enumerate(ordered):
+            button.set_reorder_target(index == min(target_index, len(ordered) - 1))
+
+    def _finish_category_reorder(self, category_id: str, global_pos: QPoint) -> None:
+        if not self._reorder_source or category_id != self._reorder_source:
+            return
+        self._update_category_reorder(category_id, global_pos)
+        source = self._reorder_source
+        target = self._reorder_target_index
+        ordered = sorted(self._category_buttons, key=lambda button: button.category.order)
+        current = next((index for index, button in enumerate(ordered) if button.category.id == source), -1)
+        final_index = target - 1 if current >= 0 and target > current else target
+        final_index = max(0, min(len(ordered) - 1, final_index))
+        landing_button = ordered[final_index] if ordered else None
+        ghost = self._reorder_ghost
+        source_button = self._reorder_source_button
+
+        def settle() -> None:
+            if ghost is not None:
+                ghost.deleteLater()
+            if source_button is not None:
+                source_button.setGraphicsEffect(None)
+                source_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._reorder_source = ""
+            self._reorder_target_index = -1
+            self._reorder_ghost = None
+            self._reorder_source_button = None
+            self._reorder_animation = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            for button in self._category_buttons:
+                button.set_reorder_target(False)
+            if target >= 0:
+                self.reorder_requested.emit(source, final_index)
+
+        if ghost is not None and landing_button is not None and target >= 0:
+            destination = QRect(landing_button.geometry())
+            self._reorder_animation = QPropertyAnimation(ghost, b"geometry", self)
+            self._reorder_animation.setDuration(190)
+            self._reorder_animation.setStartValue(ghost.geometry())
+            self._reorder_animation.setEndValue(destination)
+            self._reorder_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._reorder_animation.finished.connect(settle)
+            self._reorder_animation.start()
+        else:
+            settle()
 
     def set_categories(self, categories: list[Category], counts: dict[str, int], current_id: str) -> None:
+        self._category_buttons = []
         while self.layout.count():
+
             item = self.layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
@@ -798,6 +1081,10 @@ class CategoryBar(QScrollArea):
             button.context_requested.connect(self.context_requested)
             button.internal_drop_requested.connect(self.internal_drop_requested)
             button.external_drop_requested.connect(self.external_drop_requested)
+            button.reorder_started.connect(self._start_category_reorder)
+            button.reorder_moved.connect(self._update_category_reorder)
+            button.reorder_finished.connect(self._finish_category_reorder)
+            self._category_buttons.append(button)
             self.layout.addWidget(button)
         add_button = QToolButton()
         add_button.setText("＋  新建分类")
@@ -923,46 +1210,19 @@ class IconGridView(QWidget):
             self._hover_timer.start()
 
     def _update_hover_targets(self, position: QPointF | None = None) -> None:
-        """Map pointer distance to a same-row Dock wave.
-
-        Pointer movement is sampled continuously while a tile is hovered. Each
-        icon then follows its own spring target, producing a trailing wave rather
-        than launching one fixed 2D distance animation.
-        """
+        """Scale only the hovered icon; tile geometry remains fixed."""
         if not self.tiles:
             return
-
-        pointer = QPointF(position) if position is not None else QPointF(
-            self.mapFromGlobal(QCursor.pos())
-        )
-        anchor = None
+        hovered_id = self._hovered_id
         if position is not None:
-            anchor = next(
-                (tile for tile in self.tiles.values() if tile.geometry().contains(pointer.toPoint())),
+            point = QPointF(position).toPoint()
+            hovered = next(
+                (tile for tile in self.tiles.values() if tile.geometry().contains(point)),
                 None,
             )
-        if anchor is None:
-            anchor = self.tiles.get(self._hovered_id)
-
-        if anchor is None:
-            for tile in self.tiles.values():
-                tile.set_target_scale(1.0)
-            return
-
-        in_grid = self.rect().contains(pointer.toPoint())
-        if not in_grid:
-            pointer = QPointF(anchor.geometry().center())
-
-        row_top = anchor.geometry().top()
-        radius = max(78.0, float(anchor.width()) * HOVER_WAVE_RADIUS_FACTOR)
+            hovered_id = hovered.item.id if hovered is not None else ""
         for tile in self.tiles.values():
-            same_row = abs(tile.geometry().top() - row_top) <= 1
-            if not same_row:
-                tile.set_target_scale(1.0)
-                continue
-            horizontal_distance = abs(tile.geometry().center().x() - pointer.x())
-            influence = math.exp(-0.5 * (horizontal_distance / radius) ** 2)
-            tile.set_target_scale(1.0 + (MAX_HOVER_SCALE - 1.0) * influence)
+            tile.set_target_scale(MAX_HOVER_SCALE if tile.item.id == hovered_id else 1.0)
 
     def _advance_hover_animation(self) -> None:
         elapsed = 1.0 / 60.0
@@ -1097,6 +1357,13 @@ class IconGridView(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawRoundedRect(tile, 5, 5)
 
+            if self.current_category_id == "favorites":
+                title_text = "还没有常用图标"
+                hint_text = "右键图标选“固定到常用”固定；启动过的图标也会按次数排到这里"
+            else:
+                title_text = "把这个分类的图标拖进来"
+                hint_text = "文件会真实移入桌匣，拖出即可放回资源管理器"
+
             title_font = QFont("Microsoft YaHei UI")
             title_font.setPointSizeF(15.0)
             title_font.setWeight(QFont.Weight.DemiBold)
@@ -1105,7 +1372,7 @@ class IconGridView(QWidget):
             painter.drawText(
                 QRectF(20, center.y() + 2, self.width() - 40, 26),
                 Qt.AlignmentFlag.AlignCenter,
-                "把这个分类的图标拖进来",
+                title_text,
             )
             hint_font = QFont("Microsoft YaHei UI")
             hint_font.setPointSizeF(11.0)
@@ -1114,7 +1381,7 @@ class IconGridView(QWidget):
             painter.drawText(
                 QRectF(20, center.y() + 34, self.width() - 40, 22),
                 Qt.AlignmentFlag.AlignCenter,
-                "文件会真实移入桌匣，拖出即可放回资源管理器",
+                hint_text,
             )
         self._paint_drag_feedback(painter)
         painter.end()

@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QScrollArea,
-    QSizeGrip,
     QSplitter,
     QSplitterHandle,
     QVBoxLayout,
@@ -25,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from .icons import IconProvider
-from .models import Category, DockItem
+from .models import VIRTUAL_CATEGORY_IDS, Category, DockItem
 from .platform_win import desktop_dirs, desktop_icon_size, is_process_elevated, request_elevated_restart, show_in_explorer
 from .store import AppStore
 from .vault import DestinationConflict, ExportResult, ImportResult, ItemFailure, VaultError, VaultService
@@ -33,6 +32,7 @@ from .widgets import (
     CategoryBar,
     IconGridView,
     INTERNAL_MIME,
+    ResizeHandle,
     TitleBar,
     ToastBar,
     encode_internal_items,
@@ -141,6 +141,7 @@ class DockWindow(QWidget):
         self._import_thread: ImportWorker | None = None
         self._import_busy = False
         self._last_import_copy_only = False
+        self._last_import_category = ""
         self._pending_permission_paths: list[Path] = []
         self._pending_permission_category = ""
         self._initializing = True
@@ -161,7 +162,7 @@ class DockWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
-        self.setMinimumSize(620, 380)
+        self.setMinimumSize(620, 240)
         self.setAcceptDrops(True)
         self.resize(self.state.window.width, self.state.window.height)
         self._apply_window_flags(self.state.window.topmost)
@@ -179,7 +180,8 @@ class DockWindow(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet(
             "QScrollArea { background: transparent; border: 0; }"
-            "QScrollBar:vertical { background: transparent; width: 7px; margin: 4px 2px; }"
+            # The 7px inset keeps the scrollbar clear of the window resize strip.
+            "QScrollBar:vertical { background: transparent; width: 7px; margin: 6px 7px; }"
             "QScrollBar::handle:vertical { background: rgba(255,255,255,0.16); border-radius: 4px; min-height: 30px; }"
             f"QScrollBar::handle:vertical:hover {{ background: {theme.ACCENT_HOVER}; }}"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
@@ -200,9 +202,19 @@ class DockWindow(QWidget):
         root.addWidget(self.splitter, 1)
         root.addWidget(self.toast)
 
-        self.size_grip = QSizeGrip(self)
-        self.size_grip.setFixedSize(18, 18)
-        self.size_grip.setStyleSheet("background: transparent;")
+        edge = Qt.Edge
+        self._resize_handles: list[ResizeHandle] = [
+            ResizeHandle(edges, self)
+            for edges in (
+                edge.LeftEdge,
+                edge.RightEdge,
+                edge.TopEdge,
+                edge.BottomEdge,
+                edge.LeftEdge | edge.BottomEdge,
+                edge.RightEdge | edge.BottomEdge,
+            )
+        ]
+        self._layout_resize_handles()
 
         self._geometry_timer = QTimer(self)
         self._geometry_timer.setSingleShot(True)
@@ -247,6 +259,7 @@ class DockWindow(QWidget):
         self.category_bar.category_selected.connect(self.select_category)
         self.category_bar.add_requested.connect(self.add_category)
         self.category_bar.context_requested.connect(self.show_category_menu)
+        self.category_bar.reorder_requested.connect(self.reorder_category)
         self.category_bar.internal_drop_requested.connect(self.handle_category_drop)
         self.category_bar.external_drop_requested.connect(self.import_external_paths)
         self.grid.selection_requested.connect(self.handle_selection)
@@ -319,7 +332,8 @@ class DockWindow(QWidget):
         self.title_bar.set_category(current.name)
         items = self.vault.items_for_category(self._current_category_id)
         self.grid.set_items(items, self._current_category_id, self.selected_ids)
-        self.title_bar.set_count(len(self.state.items))
+        # The count always reflects the selected category's visible items.
+        self.title_bar.set_count(len(items))
         self.title_bar.set_pin(self.state.window.topmost)
 
     def select_category(self, category_id: str) -> None:
@@ -399,11 +413,26 @@ class DockWindow(QWidget):
         if not self._auto_hide_hidden and not self._auto_hide_animating:
             self._schedule_auto_hide_check(500)
 
+    def _layout_resize_handles(self) -> None:
+        handles = getattr(self, "_resize_handles", None)
+        if not handles:
+            return
+        width, height = self.width(), self.height()
+        border, corner = 5, 14
+        left, right, top, bottom, bottom_left, bottom_right = handles
+        left.setGeometry(QRect(0, 0, border, height))
+        right.setGeometry(QRect(width - border, 0, border, height))
+        # The title-bar buttons start below this strip, so it can span the edge.
+        top.setGeometry(QRect(8, 0, max(0, width - 16), border))
+        bottom.setGeometry(QRect(0, height - border, width, border))
+        bottom_left.setGeometry(QRect(0, height - corner, corner, corner))
+        bottom_right.setGeometry(QRect(width - corner, height - corner, corner, corner))
+        for handle in handles:
+            handle.raise_()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if hasattr(self, "size_grip"):
-            self.size_grip.move(self.width() - 19, self.height() - 19)
-            self.size_grip.raise_()
+        self._layout_resize_handles()
         if not self._initializing and not self._folding and not self._collapsed:
             self._geometry_timer.start()
 
@@ -459,14 +488,14 @@ class DockWindow(QWidget):
     def collapse_to_titlebar(self) -> None:
         if self._folding or self._collapsed:
             return
-        self._expanded_height = max(380, self.height())
+        self._expanded_height = max(240, self.height())
         self._collapsed = True
         self._folding = True
         self.title_bar.set_fold_state(True)
         self.splitter.setEnabled(False)
         self.toast.hide()
-        self.setMinimumHeight(56)
-        self._animate_height(56)
+        self.setMinimumHeight(theme.TITLEBAR_HEIGHT)
+        self._animate_height(theme.TITLEBAR_HEIGHT)
 
     def expand_from_fold(self) -> None:
         if self._folding or not self._collapsed:
@@ -475,9 +504,9 @@ class DockWindow(QWidget):
         self._folding = True
         self.splitter.show()
         self.splitter.setEnabled(True)
-        self.setMinimumHeight(380)
+        self.setMinimumHeight(240)
         self.title_bar.set_fold_state(False)
-        self._animate_height(max(380, self._expanded_height))
+        self._animate_height(max(240, self._expanded_height))
 
     def _animate_height(self, height: int) -> None:
         start = self.geometry()
@@ -491,12 +520,15 @@ class DockWindow(QWidget):
         self._folding = False
         if self._collapsed:
             self.splitter.hide()
-            self.size_grip.hide()
-            self.setMinimumHeight(56)
+            for handle in self._resize_handles:
+                handle.hide()
+            self.setMinimumHeight(theme.TITLEBAR_HEIGHT)
         else:
             self.splitter.show()
-            self.size_grip.show()
-            self.setMinimumHeight(380)
+            for handle in self._resize_handles:
+                handle.show()
+                handle.raise_()
+            self.setMinimumHeight(240)
         self._schedule_auto_hide_check(500)
         self.update()
 
@@ -857,6 +889,11 @@ class DockWindow(QWidget):
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
             self.show_toast(f"Windows 无法打开：{item.display_name}", error=True)
+            return
+        self.vault.record_launch(item_id)
+        if self._current_category_id == "favorites":
+            # Ranking may have changed, so the 常用 view is rebuilt.
+            self.refresh()
 
     def _drag_pixmap(self, icon: QIcon, count: int) -> QPixmap:
         if count <= 1:
@@ -960,6 +997,7 @@ class DockWindow(QWidget):
             return
         self._import_busy = True
         self._last_import_copy_only = copy_only
+        self._last_import_category = category_id
         logging.info("Import requested: category=%s count=%s copy_only=%s", category_id, len(local_paths), copy_only)
         self.show_toast(f"正在{'复制' if copy_only else '移入'} {len(local_paths)} 个项目…")
         worker = ImportWorker(self.vault, local_paths, category_id, copy_only, self)
@@ -970,6 +1008,9 @@ class DockWindow(QWidget):
 
     def _on_import_finished(self, result: ImportResult) -> None:
         self._import_busy = False
+        if self._last_import_category == "favorites" and result.imported:
+            # Dropping onto 常用 means "keep these at hand": pin them.
+            self.vault.move_items_to_category([item.id for item in result.imported], "favorites")
         self.refresh()
         if result.failed:
             for failure in result.failed:
@@ -1096,16 +1137,24 @@ class DockWindow(QWidget):
             menu.addAction("打开", lambda: self.activate_item(item.id))
             menu.addAction("编辑显示名称…", lambda: self.rename_item_dialog(item.id))
             menu.addAction("在仓库中显示", lambda: show_in_explorer(self.vault.item_path(item)))
+            if item.pinned:
+                menu.addAction("从常用移除", lambda: self.unpin_selected())
+            else:
+                menu.addAction("固定到常用", lambda: self.pin_selected())
             if item.source_retained:
                 retained_action = menu.addAction("桌面原图标仍保留（当前为副本）")
                 retained_action.setEnabled(False)
+            menu.addSeparator()
+        elif any(item.pinned for item in items):
+            menu.addAction("从常用移除", lambda: self.unpin_selected())
             menu.addSeparator()
 
         category_menu = menu.addMenu("移动到分类")
         for category in sorted(self.state.categories, key=lambda value: value.order):
             if category.id == "favorites":
-                action = category_menu.addAction("常用（全部图标）")
-                action.setEnabled(False)
+                action = category_menu.addAction("常用（固定）")
+                action.setEnabled(any(not item.pinned for item in items))
+                action.triggered.connect(lambda _checked=False: self.move_selected_to_category("favorites"))
                 continue
             action = category_menu.addAction(category.name)
             action.setEnabled(any(item.category_id != category.id for item in items))
@@ -1133,6 +1182,16 @@ class DockWindow(QWidget):
         self.vault.move_items_to_category(list(self.selected_ids), category_id)
         self.refresh()
 
+    def pin_selected(self) -> None:
+        self.vault.move_items_to_category(list(self.selected_ids), "favorites")
+        self.refresh()
+        self.show_toast("已固定到常用")
+
+    def unpin_selected(self) -> None:
+        self.vault.unpin_items(list(self.selected_ids))
+        self.refresh()
+        self.show_toast("已从常用移除")
+
     def add_category(self) -> None:
         name, accepted = QInputDialog.getText(self, "新建分类", "分类名称：")
         if not accepted or not name.strip():
@@ -1151,6 +1210,14 @@ class DockWindow(QWidget):
         self.selected_ids.clear()
         self.refresh()
 
+    def reorder_category(self, category_id: str, target_index: int) -> None:
+        if self.vault.reorder_category(category_id, target_index):
+            self.refresh()
+
+    def _move_category(self, category_id: str, delta: int) -> None:
+        self.vault.move_category(category_id, delta)
+        self.refresh()
+
     def show_category_menu(self, category_id: str, position: QPoint) -> None:
         category = next((item for item in self.state.categories if item.id == category_id), None)
         if not category:
@@ -1162,14 +1229,19 @@ class DockWindow(QWidget):
             "QMenu::item { padding: 7px 24px 7px 12px; border-radius: 7px; }"
             f"QMenu::item:selected {{ background: {theme.ACCENT_FILL}; color: {theme.TEXT_PRIMARY}; }}"
         )
+        if category_id in VIRTUAL_CATEGORY_IDS:
+            hint = menu.addAction("按使用频率自动排序")
+            hint.setEnabled(False)
+            menu.exec(position)
+            return
         menu.addAction("重命名分类…", lambda: self.rename_category_dialog(category_id))
         menu.addAction("更改颜色…", lambda: self.change_category_color(category_id))
         self._add_arrange_actions(menu, category_id)
-        menu.addAction("向左移动", lambda: self.vault.move_category(category_id, -1))
-        menu.addAction("向右移动", lambda: self.vault.move_category(category_id, 1))
+        menu.addAction("向左移动", lambda: self._move_category(category_id, -1))
+        menu.addAction("向右移动", lambda: self._move_category(category_id, 1))
         menu.addSeparator()
         delete_action = menu.addAction("删除分类…", lambda: self.delete_category_dialog(category_id))
-        delete_action.setEnabled(len(self.state.categories) > 1 and category_id != "favorites")
+        delete_action.setEnabled(len(self.state.categories) > 1 and category_id not in VIRTUAL_CATEGORY_IDS)
         menu.exec(position)
 
     def _add_arrange_actions(self, menu: QMenu, category_id: str) -> None:
@@ -1229,7 +1301,11 @@ class DockWindow(QWidget):
         self.refresh()
 
     def delete_category_dialog(self, category_id: str) -> None:
-        others = [item for item in sorted(self.state.categories, key=lambda value: value.order) if item.id != category_id]
+        others = [
+            item
+            for item in sorted(self.state.categories, key=lambda value: value.order)
+            if item.id != category_id and item.id not in VIRTUAL_CATEGORY_IDS
+        ]
         if not others:
             self.show_toast("至少需要保留一个分类", error=True)
             return

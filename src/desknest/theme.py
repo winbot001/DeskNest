@@ -38,7 +38,15 @@ PINK = "#FF375F"
 YELLOW = "#FFD60A"
 
 CATEGORY_COLORS = [ACCENT, SUCCESS, WARNING, PURPLE, PINK, YELLOW]
-DEFAULT_CATEGORY_IDS = ("favorites", "tools", "games", "files")
+DEFAULT_CATEGORY_IDS = ("favorites", "software", "ai", "tools", "games", "files")
+DEFAULT_CATEGORY_COLORS = {
+    "favorites": ACCENT,
+    "software": PINK,
+    "ai": "#AC8EFF",
+    "tools": SUCCESS,
+    "games": WARNING,
+    "files": PURPLE,
+}
 LEGACY_DEFAULT_COLORS = {
     "favorites": "#65D6FF",
     "tools": "#7BE0B5",
@@ -46,16 +54,18 @@ LEGACY_DEFAULT_COLORS = {
     "files": "#C49BFF",
 }
 
+# Chrome height of the title bar, shared by the widget and the fold animation.
+TITLEBAR_HEIGHT = 36
+
 
 def category_display_color(category_id: str, stored: str) -> str:
     """Upgrade untouched legacy defaults to the new macOS palette."""
-    try:
-        index = DEFAULT_CATEGORY_IDS.index(category_id)
-    except ValueError:
+    default = DEFAULT_CATEGORY_COLORS.get(category_id)
+    if default is None:
         return stored
     legacy = LEGACY_DEFAULT_COLORS.get(category_id, "")
     if stored.lower() == legacy.lower():
-        return CATEGORY_COLORS[index]
+        return default
     return stored
 
 

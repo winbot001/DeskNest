@@ -5,15 +5,29 @@ from datetime import datetime, timezone
 from typing import Any
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 6
 
 
 DEFAULT_CATEGORY_SPECS = (
     ("favorites", "常用", "#0A84FF"),
+    ("software", "软件", "#FF375F"),
+    ("ai", "AI", "#AC8EFF"),
     ("tools", "工具", "#30D158"),
     ("games", "游戏", "#FF9F0A"),
     ("files", "文件", "#BF5AF2"),
 )
+
+# 常用 ranks launched icons and cannot be an item's home category.
+VIRTUAL_CATEGORY_IDS = ("favorites",)
+
+DEFAULT_FAVORITES_LIMIT = 12
+
+# Categories introduced by each schema bump; only these are seeded into
+# existing profiles, so categories the user deleted on purpose stay deleted.
+INTRODUCED_CATEGORIES = {
+    2: ("software",),
+    5: ("ai",),
+}
 
 
 @dataclass
@@ -51,6 +65,10 @@ class DockItem:
     missing: bool = False
     source_retained: bool = False
     imported_at: str = ""
+    launch_count: int = 0
+    last_launched: str = ""
+    pinned: bool = False
+    favorite_order: int = -1
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], fallback_order: int = 0) -> "DockItem":
@@ -68,6 +86,10 @@ class DockItem:
             missing=bool(raw.get("missing", False)),
             source_retained=bool(raw.get("source_retained", False)),
             imported_at=str(raw.get("imported_at") or ""),
+            launch_count=max(0, _int(raw.get("launch_count"), 0)),
+            last_launched=str(raw.get("last_launched") or ""),
+            pinned=bool(raw.get("pinned", False)),
+            favorite_order=_int(raw.get("favorite_order"), -1),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -85,6 +107,10 @@ class DockItem:
             "missing": self.missing,
             "source_retained": self.source_retained,
             "imported_at": self.imported_at,
+            "launch_count": self.launch_count,
+            "last_launched": self.last_launched,
+            "pinned": self.pinned,
+            "favorite_order": self.favorite_order,
         }
 
 
@@ -137,6 +163,7 @@ class AppState:
     window: WindowState = field(default_factory=WindowState)
     autostart: bool = True
     auto_classify_version: int = 1
+    favorites_limit: int = DEFAULT_FAVORITES_LIMIT
 
     @classmethod
     def default(cls) -> "AppState":
@@ -156,7 +183,7 @@ class AppState:
             categories = [
                 Category.from_dict(entry, index)
                 for index, entry in enumerate(categories_raw)
-                if isinstance(entry, dict) and entry.get("id")
+                if isinstance(entry, dict) and entry.get("id") and str(entry.get("id")) != "all"
             ]
             state = cls(categories=categories or cls.default().categories)
 
@@ -178,14 +205,15 @@ class AppState:
                 if not isinstance(entry, dict) or not entry.get("id"):
                     continue
                 item = DockItem.from_dict(entry, index)
-                if item.category_id not in seen_categories:
-                    item.category_id = state.categories[0].id
+                if item.category_id not in seen_categories or item.category_id in VIRTUAL_CATEGORY_IDS:
+                    item.category_id = _home_category_id(state.categories)
                 items.append(item)
         state.items = items
         state.window = WindowState.from_dict(raw.get("window") if isinstance(raw.get("window"), dict) else None)
         state.autostart = bool(raw.get("autostart", True))
         state.auto_classify_version = _int(raw.get("auto_classify_version"), 0)
-        state.schema_version = _int(raw.get("schema_version"), SCHEMA_VERSION)
+        state.favorites_limit = max(3, min(60, _int(raw.get("favorites_limit"), DEFAULT_FAVORITES_LIMIT)))
+        state.schema_version = _int(raw.get("schema_version"), 1)
         return state
 
     def to_dict(self) -> dict[str, Any]:
@@ -196,7 +224,16 @@ class AppState:
             "window": self.window.to_dict(),
             "autostart": self.autostart,
             "auto_classify_version": self.auto_classify_version,
+            "favorites_limit": self.favorites_limit,
         }
+
+
+def _home_category_id(categories: list[Category]) -> str:
+    """First category that can actually hold an item (常用 cannot)."""
+    for category in categories:
+        if category.id not in VIRTUAL_CATEGORY_IDS:
+            return category.id
+    return categories[0].id
 
 
 def now_iso() -> str:

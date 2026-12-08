@@ -118,6 +118,8 @@ class ApplicationController:
         self.pin_action: QAction | None = None
         self.autostart_action: QAction | None = None
         self.auto_hide_action: QAction | None = None
+        self.favorites_menu: QMenu | None = None
+        self._favorites_actions: list[tuple[QAction, int]] = []
         self._build_tray()
         self.window.hidden_to_tray.connect(self._sync_show_action)
 
@@ -148,6 +150,16 @@ class ApplicationController:
         self.auto_hide_action.setCheckable(True)
         self.auto_hide_action.setChecked(self.store.state.window.auto_hide_enabled)
         self.auto_hide_action.toggled.connect(self._set_auto_hide)
+        self.favorites_menu = menu.addMenu("常用显示数量")
+        self._favorites_actions: list[tuple[QAction, int]] = []
+        for limit in (6, 12, 18, 24):
+            action = self.favorites_menu.addAction(f"前 {limit} 个")
+            action.setCheckable(True)
+            action.setChecked(limit == self.store.state.favorites_limit)
+            action.triggered.connect(
+                lambda _checked=False, value=limit: self._set_favorites_limit(value)
+            )
+            self._favorites_actions.append((action, limit))
         menu.addSeparator()
         menu.addAction("打开数据目录", lambda: show_in_explorer(self.store.data_dir))
         menu.addSeparator()
@@ -175,6 +187,15 @@ class ApplicationController:
         if self.show_action:
             visible = self.window.isVisible() and not self.window.isMinimized()
             self.show_action.setText("隐藏桌匣" if visible else "显示桌匣")
+
+    def _set_favorites_limit(self, limit: int) -> None:
+        self.store.state.favorites_limit = max(3, min(60, limit))
+        self.store.save()
+        for action, value in self._favorites_actions:
+            action.blockSignals(True)
+            action.setChecked(value == self.store.state.favorites_limit)
+            action.blockSignals(False)
+        self.window.refresh()
 
     def _tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -262,7 +283,15 @@ def main() -> int:
     _configure_logging(store)
     orphans = store.reconcile()
     vault = VaultService(store)
+    try:
+        vault.seed_new_default_categories()
+    except OSError:
+        logging.exception("Could not seed new default categories")
     vault.auto_classify_legacy_items()
+    try:
+        vault.reclassify_tools_as_software()
+    except OSError:
+        logging.exception("Could not reclassify tools as software")
     icon_provider = IconProvider(store, vault)
     icon = create_app_icon()
     window = DockWindow(store, vault, icon_provider, icon)
