@@ -1,0 +1,18 @@
+[package]
+name = "desknest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "desknest"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+desknest-core.workspace = true
+desknest-platform-win.workspace = true
+desknest-ui.workspace = true
+
+[build-dependencies]
+embed-resource = "3.0"

@@ -1,0 +1,10 @@
+[package]
+name = "desknest-platform-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+desknest-core.workspace = true
+raw-window-handle.workspace = true
+windows.workspace = true

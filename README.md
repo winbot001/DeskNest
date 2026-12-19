@@ -21,9 +21,28 @@ Windows 10/11 桌面图标聚合悬浮框，采用 macOS 风格的深色不透�
 
 桌匣需要移动 Windows 桌面上的真实文件，因此便携版程序声明为管理员权限运行。双击启动时请在 UAC 提示中选择“是”。这与 macOS Dock 的普通权限不同，是因为 Windows 默认限制普通进程修改桌面目录。
 
+## GPUI Kit 重写版（Rust）
+
+当前主干已用 [GPUI Kit](https://crates.io/crates/gpui-kit)（Rust）重新构建，并在桌面图标收纳之外增加了**时间显示**（标题栏实时时钟）与**番茄闹钟**（专注 25 分钟 / 短休息 5 分钟 / 长休息 15 分钟，支持开始、暂停、继续、重置、跳过，阶段结束时提示音并闪烁任务栏）。
+
+工作区结构：
+
+- `apps/desknest`：程序入口（`#![windows_subsystem = "windows"]`，后台运行不弹控制台），`build.rs` 嵌入图标与版本信息
+- `crates/core`：数据模型、存储（与 Python 版共用 `data.json`）、番茄钟状态机
+- `crates/platform-win`：全部 Win32 调用（无边框窗口缩放、置顶、提示音、DPI 等）
+- `crates/ui`：GPUI 视图
+
+GPUI 版目前包含：分类侧栏（点击切换、收起/展开）、图标网格（悬停放大、Ctrl+滚轮缩放图标）、单击启动图标、标题栏时钟、置顶/最小化/折叠按钮、可拖动缩放的窗口并持久化位置（与 Python 版共用 `DeskNestData\data.json`），以及番茄闹钟面板。上面“功能”一节中描述的托盘菜单、边缘自动隐藏、拖入/拖出文件、右键菜单、多选、单实例等仍属于 Python 版，尚未移植到 GPUI 版；开机启动项需指向新的 `DeskNest.exe`（见下文）。
+
 ## 运行
 
-开发环境：
+GPUI 版（Rust，需要 stable 工具链）：
+
+```powershell
+cargo run --release -p desknest
+```
+
+旧版 Python 实现（PySide6）：
 
 ```powershell
 python -m venv .venv
@@ -31,13 +50,13 @@ python -m venv .venv
 .\.venv\Scripts\python.exe run.py
 ```
 
-打包：
+打包（Rust 版，可加 `-TargetDir <目录>` 指定 `CARGO_TARGET_DIR`，`-SkipBuild` 跳过编译）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_portable.ps1
 ```
 
-产物位于 `dist\DeskNest\`，同时生成 `dist\DeskNest-v1.0.0-win-portable.zip`。
+产物位于 `dist\DeskNest\`（`DeskNest.exe` 与 `assets\`），同时生成 `dist\DeskNest-v<版本>-win-portable.zip`。
 
 ## 数据位置
 
