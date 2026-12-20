@@ -1,7 +1,16 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）以及磨砂玻璃主题（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、以及托盘可见性 / 关闭确认修复（见下）。
+
+## 2026-12-20 · 修复“没有托盘” + 关闭前询问（最小化到托盘 / 退出程序）
+
+- **托盘排查**：托盘图标其实已由 `Shell_NotifyIconW` 成功创建，只是 Windows 11 默认把新图标折叠进了任务栏 `^` 隐藏图标区（截图是溢出面板第一格：深蓝底 + 蓝/绿/橙三色块，正是 DeskNest）。`HKCU\Control Panel\NotifyIconSettings\<hash>` 中 dist exe 对应项的 `IsPromoted` 为空 → 被折叠。已把该值设为 `1`；重启后图标直接显示在时钟左侧（证据 `docs/tray-promoted.png`）。以后路径变化仍需在“设置 → 个性化 → 任务栏 → 其他系统托盘图标”里打开。
+- **关闭确认**：`main` 里给窗口注册 `window.on_window_should_close(cx, |...| { flag.set(true); false })`，用 `Rc<Cell<bool>>` 接住任务栏关闭 / Alt+F4 的 WM_CLOSE（返回 false 拦截），view 的 on_frame 用 `take_close_request` 消费：若窗口被最小化/隐藏先还原，然后 `Dialog::CloseChoice`。
+- **对话框**：`Dialog::CloseChoice` 自绘模态：“关闭桌匣 / 要最小化到托盘，还是退出桌匣？”；按钮为 取消 / 最小化到托盘（`hide_dock`）/ 退出程序（`quit_app`）。通用对话框页脚改为仅 `ok_label` 非空时显示，CloseChoice 自带三按钮页脚。
+- **标题栏关闭按钮**：右上角新增 `IconName::X` 的 `btn-close`（tooltip 关闭桌匣），点击同样打开 CloseChoice；`cancel` 仅关闭对话框。
+- 验证（临时 data dir，debug）：发 `WM_CLOSE` → 出关闭确认模态（`docs/close-choice-dialog.png`）；点“最小化到托盘” → `IsWindowVisible=False` 且进程存活；发托盘回调 → 窗口恢复 visible；再次 `WM_CLOSE` → 点“退出程序” → 进程退出。`fmt` / `clippy --all-targets -- -D warnings` / `cargo test --workspace` 60 项全过。
+- 已重新打包并启动 release（PID 35332）：`dist\DeskNest\DeskNest.exe` SHA-256 `34E79BFA…3411DB`；zip SHA-256 `B0B5A553…BEC6FA`；`IsPromoted=1` 保持，10:37 截图确认托盘图标在任务栏时钟左侧（`docs/tray-promoted.png`）。
 
 ## 2026-12-20 · 磨砂玻璃（Acrylic）主题
 

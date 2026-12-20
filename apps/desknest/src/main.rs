@@ -14,6 +14,7 @@ use desknest_core::store::{Store, default_data_dir};
 use desknest_platform_win as platform;
 use desknest_ui::{DeskNestView, Services};
 use gpui_kit::*;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -111,6 +112,15 @@ fn main() {
                     }
                     let desktop_icon_size = platform::desktop_icon_size(48);
                     let autostart_cmd = platform::autostart_command();
+                    // WM_CLOSE (taskbar close, Alt+F4) must not tear the dock
+                    // down immediately: queue a request so the view can show
+                    // the "minimize to tray / quit" choice.
+                    let close_requested = Rc::new(Cell::new(false));
+                    let close_flag = close_requested.clone();
+                    window.on_window_should_close(cx, move |_window, _cx| {
+                        close_flag.set(true);
+                        false
+                    });
                     cx.new(|cx| {
                         DeskNestView::new(
                             store,
@@ -169,6 +179,9 @@ fn main() {
                                 mouse_buttons_down: platform::mouse_buttons_down,
                                 take_tray_commands: platform::take_tray_commands,
                                 take_show_request: platform::take_show_request,
+                                take_close_request: Box::new(move || {
+                                    close_requested.replace(false)
+                                }),
                                 update_tray: platform::update_tray_state,
                                 remove_tray: platform::remove_tray,
                                 set_autostart: Box::new(move |enabled| {
