@@ -908,7 +908,7 @@ impl DeskNestView {
 
     // -- hover magnification -----------------------------------------------
 
-    /// 0..1 strength of the glass tint layers derived from the 20..100%
+    /// 0..1 strength of the glass tint layers derived from the 0..100%
     /// `glass_opacity` setting.
     fn glass_t(&self) -> f32 {
         self.glass_opacity
@@ -916,24 +916,49 @@ impl DeskNestView {
             / 100.0
     }
 
+    /// Primary surface alpha. The look at the default 65% is unchanged;
+    /// above it each tint blends all the way to 1.0, so the 0% transparency
+    /// end really is fully opaque and no desktop colour leaks through.
+    fn glass_surface(&self, default_alpha: f32) -> f32 {
+        const DEFAULT_T: f32 = 0.65;
+        let t = self.glass_t();
+        if t <= DEFAULT_T {
+            default_alpha / DEFAULT_T * t
+        } else {
+            default_alpha + (1.0 - default_alpha) * (t - DEFAULT_T) / (1.0 - DEFAULT_T)
+        }
+    }
+
+    /// Toasts and dialogs stay readable at lighter settings, but also become
+    /// fully opaque when the main surfaces do.
+    fn glass_overlay(&self, default_alpha: f32) -> f32 {
+        const DEFAULT_T: f32 = 0.65;
+        let t = self.glass_t();
+        if t <= DEFAULT_T {
+            default_alpha
+        } else {
+            default_alpha + (1.0 - default_alpha) * (t - DEFAULT_T) / (1.0 - DEFAULT_T)
+        }
+    }
+
     fn glass_root_top(&self) -> f32 {
-        0.462 * self.glass_t()
+        self.glass_surface(0.30)
     }
 
     fn glass_root_bottom(&self) -> f32 {
-        0.338 * self.glass_t()
+        self.glass_surface(0.22)
     }
 
     fn glass_titlebar(&self) -> f32 {
-        0.677 * self.glass_t()
+        self.glass_surface(0.44)
     }
 
     fn glass_sidebar(&self) -> f32 {
-        0.554 * self.glass_t()
+        self.glass_surface(0.36)
     }
 
     fn glass_panel(&self) -> f32 {
-        0.615 * self.glass_t()
+        self.glass_surface(0.40)
     }
 
     fn icon_px(&self) -> f32 {
@@ -3314,7 +3339,7 @@ impl DeskNestView {
                         .px(px(14.))
                         .py(px(6.))
                         .rounded_full()
-                        .bg(hex(TOAST_BG).opacity(GLASS_TOAST))
+                        .bg(hex(TOAST_BG).opacity(self.glass_overlay(GLASS_TOAST)))
                         .border_1()
                         .border_color(white_alpha(0.11))
                         .text_size(px(12.))
@@ -3557,7 +3582,7 @@ impl DeskNestView {
                         .rounded(px(14.))
                         .border_1()
                         .border_color(white_alpha(0.12))
-                        .bg(hex(0x25262B).opacity(GLASS_DIALOG))
+                        .bg(hex(0x25262B).opacity(self.glass_overlay(GLASS_DIALOG)))
                         .pt(px(16.))
                         .pb(px(14.))
                         .pl(px(18.))
@@ -4122,7 +4147,7 @@ impl Render for SettingsView {
                         .w_full()
                         .text_size(px(11.))
                         .text_color(hex(TEXT_TERTIARY))
-                        .child("0% = 完全不透明（最深） · 100% = 全透明（只保留磨砂背景）"),
+                        .child("0% = 不透明（不显示桌面背景） · 100% = 全透明（只保留磨砂背景）"),
                 )
                 .into_any_element(),
         );

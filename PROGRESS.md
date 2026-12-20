@@ -3,6 +3,14 @@
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
 > `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
 
+## 2026-12-20 · 修复“透明度 0%（显示完全不透明）仍有透色 / 颜色区分”
+
+- 用户反馈 `glass_opacity=100`（滑块显示玻璃透明度 0%）时仍看到颜色区分。检查旧 alpha 公式：`t=1` 时 root_top `.462`、root_bottom `.338`、titlebar `.677`、sidebar `.554`、panel `.615`，toast `.84`、dialog `.90` —— 全都不到 1.0，所以实际上仍然透出 Acrylic 背景；滑块提示“完全不透明”不准确。
+- 修复（`crates/ui/src/lib.rs`）：`glass_surface(default_alpha)` 与 `glass_overlay(default_alpha)` 改为分段曲线：`t≤0.65` 时保持原有效果（默认 65% 的视觉不变；主面板 `default_alpha` = .30/.22/.44/.36/.40，toast/dialog = .84/.90）；`t>0.65` 时线性混合到 `1.0`。`t=1.0`（玻璃透明度 0%）时 root 渐变两端、titlebar、sidebar、panel、toast、dialog 的 alpha 全部为 **1.0**，不再透出桌面背景。滑块提示文案改为“0% = 不透明（不显示桌面背景） · 100% = 全透明（只保留磨砂背景）”。
+- 说明：完全透明与否只控制**背景玻璃层的透底**；界面仍会保留有意的配色区分——选中的分类行蓝色高亮、accent 蓝色按钮、分类彩色图标、以及各分区底色的细微深浅（titlebar #202125 / sidebar #222327 / root #1D1E22 等）。这些不是透明度泄漏。
+- 验证：debug 测试 profile `glass_opacity=100` 截图 `opaque100.png` 显示窗口背景为纯深色（无壁纸颜色渗出），蓝色选中分类与 accent 按钮依然存在（设计如此）。`fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- 已重新打包并启动 release（PID 4472）：exe SHA-256 `69C4F5003A4A6BB53BBD7E61B0C19B6D1D370AFE48167F39F16432E45FEF1082`；zip 10,692,920 字节，SHA-256 `37357317BA9CB2C86FE5C21AF1AD23C1FAC1899136AAE0CC367D51D16833B311`。v0.2.0 Release 附件与 tag 将同步更新到这次构建。
+
 ## 2026-12-20 · 修复标题栏双 X + 设置弹窗打开时阻止自动隐藏
 
 - **双 X**：把窗口设成 `WS_EX_TOOLWINDOW` 后，标题栏出现第二个“红色底 + 小 x”按钮，盖在我们自己的关闭按钮上。根因是 GPUI 的 Normal 窗口带 `WS_SYSMENU`，切到 tool window 后 Windows 会自己绘制经典关闭按钮。修复 `crates/platform-win/src/shell.rs::hide_from_taskbar`：同时清掉 `GWL_STYLE` 的 `WS_SYSMENU`（`style & !WS_SYSMENU.0`），和 exstyle 一起改后 `SetWindowPos(SWP_FRAMECHANGED)`。验证主窗口 `GWL_STYLE=0x14C70000`（`sysmenu=False`）、`exstyle=0x200180`（`tool=True`）；截图 `titlebar-fixed` 标题栏只剩我们自绘的 pin / 最小化 / 折叠 / 设置 / 单个 ×，红色系统 X 消失。
