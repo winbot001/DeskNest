@@ -7,14 +7,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-    DV_E_FORMATETC, E_OUTOFMEMORY, GlobalFree, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, POINT, S_OK,
+    DV_E_FORMATETC, E_OUTOFMEMORY, GlobalFree, HANDLE, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, POINT,
+    S_OK,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DATADIR_GET, DVASPECT_CONTENT,
     FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
     STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
@@ -23,7 +27,7 @@ use windows::Win32::System::Ole::{
     IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::DROPFILES;
+use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows_core::{BOOL, HRESULT, Ref, implement, w};
 
 fn preferred_effect_format() -> u16 {
@@ -91,6 +95,94 @@ fn global_of(format: &FORMATETC, files: &[PathBuf], preferred: u32) -> Option<HG
         unsafe { global_from_bytes(&preferred.to_ne_bytes()) }
     } else {
         None
+    }
+}
+
+/// Publishes the selected vault paths to the system clipboard as a file list
+/// (`CF_HDROP`). `cut` sets the preferred drop effect to move, mirroring
+/// Explorer's Ctrl+X; otherwise it is a normal Ctrl+C copy.
+pub fn clipboard_write_files(files: &[PathBuf], cut: bool) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let mut ok = false;
+        if EmptyClipboard().is_ok()
+            && let Some(hdrop) = global_from_bytes(&hdrop_bytes(files))
+        {
+            if SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hdrop.0))).is_ok() {
+                let effect = if cut {
+                    DROPEFFECT_MOVE.0
+                } else {
+                    DROPEFFECT_COPY.0
+                };
+                if let Some(handle) = global_from_bytes(&effect.to_ne_bytes()) {
+                    if SetClipboardData(preferred_effect_format() as u32, Some(HANDLE(handle.0)))
+                        .is_ok()
+                    {
+                        ok = true;
+                    } else {
+                        let _ = GlobalFree(Some(handle));
+                    }
+                }
+            } else {
+                let _ = GlobalFree(Some(hdrop));
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Reads a file list from the system clipboard. The boolean is true when the
+/// source asked for a move (Ctrl+X), false for a copy or an unknown effect.
+pub fn clipboard_read_files() -> Option<(Vec<PathBuf>, bool)> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<(Vec<PathBuf>, bool)> {
+            if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+                return None;
+            }
+            let handle = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+            if handle.0.is_null() {
+                return None;
+            }
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut files = Vec::new();
+            for index in 0..count {
+                let len = DragQueryFileW(hdrop, index, None) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let mut buffer = vec![0u16; len + 1];
+                let written = DragQueryFileW(hdrop, index, Some(buffer.as_mut_slice())) as usize;
+                if written > 0 {
+                    buffer.truncate(written);
+                    files.push(PathBuf::from(String::from_utf16_lossy(&buffer)));
+                }
+            }
+            let mut cut = false;
+            let effect_format = preferred_effect_format() as u32;
+            if IsClipboardFormatAvailable(effect_format).is_ok()
+                && let Ok(effect_handle) = GetClipboardData(effect_format)
+                && !effect_handle.0.is_null()
+            {
+                let pointer = GlobalLock(HGLOBAL(effect_handle.0));
+                if !pointer.is_null() {
+                    cut = (*(pointer as *const u32) & DROPEFFECT_MOVE.0) != 0;
+                    let _ = GlobalUnlock(HGLOBAL(effect_handle.0));
+                }
+            }
+            Some((files, cut))
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 

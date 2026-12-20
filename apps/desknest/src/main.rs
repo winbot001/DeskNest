@@ -129,6 +129,8 @@ fn main() {
                                 clock: platform::local_now,
                                 on_alarm: Box::new(move || platform::notify_alarm(hwnd)),
                                 open_path: platform::open_path,
+                                clipboard_write_files: platform::clipboard_write_files,
+                                clipboard_read_files: platform::clipboard_read_files,
                                 desktop_icon_size,
                                 set_topmost: Box::new(move |value| {
                                     if let Some(hwnd) = hwnd {

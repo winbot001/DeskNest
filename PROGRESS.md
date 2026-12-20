@@ -3,6 +3,30 @@
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
 > `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
 
+## 2026-12-20 · 按 Windows 资源管理器习惯的键盘快捷键
+
+- 需求：“盒子里的所有快捷操作要跟随系统，比如 F2 是重命名”。在根视图加 `.on_key_down` → `DeskNestView::handle_key_down`（`KeyDownEvent.keystroke.key` 小写匹配、跳过 `is_held` 重复、Alt 组合不拦截）。在 tile 的 `on_tile_primary_down` 里 `window.focus(&self.focus_handle, cx)`，并在 `confirm_dialog` 结束、取消按钮（通用 dialog-cancel、CloseChoice “取消”）与 Esc 后恢复根焦点；重新打开后快捷键连续可用。
+- 映射：
+  - `F2` → `MenuCommand::RenameItem(第一个选中项)`（多选时同 Explorer 一样从第一个开始）；没有选择则 toast “请先选中一个图标”。
+  - `Enter` → 对全部选中项调 `launch_item`（ShellExecute 异步，和单击同路径）。
+  - `Delete` → `MenuCommand::Delete(selected_ids)` → 现有“删除到回收站”确认框；`Shift+Delete` 不提供永久删除，toast 提示用 Delete（安全）。
+  - `Ctrl+A` → 全选当前分类；`Esc`（无对话框）→ 清除选择。
+  - `F5` → `refresh_from_disk(true)`：`Vault::reconcile()` + `rebuild_items(true)`；从外部切回桌匣（`window.is_window_active()` 由 false→true，新增 `window_active` 字段）也会静默核对，防止 Ctrl+X 到 Explorer 粘贴后留下幽灵项。
+  - `Ctrl+Shift+N` → `open_add_category_dialog`（新建分类）。
+  - `Ctrl+C` / `Ctrl+X` → `copy_selected_to_clipboard(cut)`：选中的 vault 文件列表写入系统剪贴板 `CF_HDROP`；`drag.rs` 新增 `clipboard_write_files(files, cut)`，同时写 `Preferred DropEffect`（复制 `DROPEFFECT_COPY=1` / 剪切 `DROPEFFECT_MOVE=2`）。`Ctrl+V` → `clipboard_read_files()` 读取 CF_HDROP 与 effect，`cut` 则 `import_external_paths_with(paths, copy_only=false)` 移入，否则 copy_only=true 保留源；如果剪贴板里全是 DeskNestData 内的路径则 toast “这些文件已经在桌匣里了”。`import_external_paths` 拆出 `_with(copy_only)` 供粘贴用，普通 OLE 拖入仍 copy_only=false。
+  - 对话框内（`self.dialog.is_some()`）只处理 `Esc` → 关对话框并恢复根焦点，其余键放行给输入框（Ctrl+A、输入字母、Enter 保存不变）。
+- 平台层：`drag.rs` 导入 `OpenClipboard/EmptyClipboard/GetClipboardData/SetClipboardData/IsClipboardFormatAvailable/CloseClipboard`、`DragQueryFileW`、`HDROP`、`HANDLE`；`clipboard_read_files/write_files` 从 `desknest-platform-win` re-export；`Services` 新增 `clipboard_write_files` / `clipboard_read_files`，main 接线。
+- 实机验证（debug + 真实 profile 的测试副本，窗口 504,18,2868x367，topmost=false/auto_hide=false）：
+  - `Ctrl+A` → 截图见 22 个 tile 全部高亮；
+  - `F2` → 弹出“编辑显示名称”，预填 `Antigravity`；在输入框 `Ctrl+A`→输入 `AntigravityX`→Enter，data.json 该 item `display_name` 变为 `AntigravityX`；
+  - `Delete` → “删除到回收站 / 将 22 个图标移到回收站？”确认框；`Esc` 关闭并恢复焦点（截图未删任何文件）；
+  - `Ctrl+C` → PowerShell STA `Clipboard.GetFileDropList()` 读到 `clipboard_files=22`，first = `...\desknest-keys\data\vault\d5c8...\Antigravity.lnk`（系统剪贴板 CF_HDROP 生效）；
+  - `Ctrl+X` → `GetData("Preferred DropEffect")` bytes `02 00 00 00`（MOVE）；
+  - `Ctrl+V`：用 `Clipboard.SetFileDropList` 放入外部 `PasteProbe.txt` 后 → items 57→58，新 item `PasteProbe.txt` `source_retained=True`、图标 7378 bytes，源文件仍存在（复制语义）；`Clipboard.Clear()` 清掉测试剪贴板；
+  - `Ctrl+Shift+N` → “新建分类”对话框（输入框聚焦）；`Esc` 关闭（证明根视图 on_key_down 在子 Input 聚焦时仍能收到 Esc，并把焦点还给根）；`Enter` 在重命名输入框第一次延迟、第二次生效（SendKeys 时序，不是代码问题）。
+- 测试数据/脚本均在 `E:\AI_work\.tmp\desknest-keys`（临时 profile 副本，可删）；真实 DeskNestData 没有被改。`fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- 最终重新打包并启动 release（PID 34020）：exe SHA-256 `6AC36038644A4D9504B9DE0A9B803CA1F5CFB919668FD88168B00CA3A3D87727`；zip 10,693,471 字节，SHA-256 `F547C4E33BD1E7A3A704D4A473B234E631FB6E0AAB61ED14CB531B0DDA6D7FD8`。v0.2.0 Release 附件已替换为这个最新 zip（digest `sha256:f547c4e33bd1e7a3a704d4a473b234e631fb6e0aab61ed14cb531b0dda6d7fd8`），tag v0.2.0 移到快捷键构建提交；旧的下载链接不变、仍为 Latest。
+
 ## 2026-12-20 · 不显示任务栏按钮，只保留托盘图标
 
 - 用户要求：打开 DeskNest 时任务栏不要有图标，默认只有托盘图标。
@@ -10,7 +34,7 @@
 - 验证（debug，测试 profile）：主窗口 exstyle `0x200180`（`WS_EX_TOOLWINDOW=true`, `WS_EX_APPWINDOW=false`）；任务栏截图 `E:\AI_work\.tmp\desknest-taskbar\taskbar.png` 中已没有 DeskNest 按钮；托盘 toggle 一次 `vis=False`、再 toggle `vis=True`，exstyle 保持 `0x200180`；齿轮打开设置弹窗，枚举到窗口 exstyle 也 `0x200180`（tool=true/app=false），`WM_CLOSE` 后关闭。
 - 验证（真实 release）：PID 12628，窗口 `vis=True rect=504,18,2868x367 ex=0x200180 tool=True app=False`；任务栏截图 `docs/taskbar-tray-only.png` 中仅托盘处有 DeskNest 彩色方块图标（时钟左边、`^` 右侧），任务栏应用区没有 DeskNest 按钮。主窗口标题栏 × / Alt+F4 / 托盘菜单照旧；Alt+Tab 不再出现桌匣（符合“只留托盘”）。
 - `fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
-- 已重新打包并启动 release（PID 12628）：exe SHA-256 `4323D6C083ADA942F3511962B4A8E2478A6DA127DF1A560A0E32E6A40AE4E1A5`；zip SHA-256 `AF59A322600ADCD20EFF2C74102B24D05715D7461AE594008D83C78EDE797784`。v0.2.0 Release 附件再次替换为这个最新 zip（10,683,017 字节 / digest `sha256:af59a322600adcd20eff2c74102b24d05715d7461ae594008d83c78ede797784`），tag v0.2.0 不动（README 不再写具体 main hash，仍指最新构建）。
+- 已重新打包并启动 release（PID 12628）：exe SHA-256 `4323D6C083ADA942F3511962B4A8E2478A6DA127DF1A560A0E32E6A40AE4E1A5`；zip SHA-256 `AF59A322600ADCD20EFF2C74102B24D05715D7461AE594008D83C78EDE797784`（10,683,017 字节）。这是任务栏构建的中间版本；随后快捷键构建完成后，v0.2.0 Release 附件与 tag 已一起更新到最新提交（见快捷键节末）。
 
 ## 2026-12-20 · 修复“盒子没了 / 任务栏关闭直接进托盘”（隐藏后关闭确认不可见 + 隐藏几何被保存）
 

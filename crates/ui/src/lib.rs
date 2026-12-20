@@ -163,6 +163,10 @@ pub struct Services {
     pub on_alarm: Box<dyn Fn()>,
     /// Opens a vault file/shortcut with its shell association.
     pub open_path: fn(&Path) -> bool,
+    /// Writes a CF_HDROP file list to the clipboard (cut sets move effect).
+    pub clipboard_write_files: fn(&[PathBuf], bool) -> bool,
+    /// Reads a CF_HDROP file list and whether the source asked for a move.
+    pub clipboard_read_files: fn() -> Option<(Vec<PathBuf>, bool)>,
     /// Explorer desktop icon size, used when no zoom override is stored.
     pub desktop_icon_size: i32,
     /// Keeps the window above other windows (or releases it).
@@ -323,6 +327,9 @@ pub struct DeskNestView {
     /// Shell icon extraction must run after the IDropTarget callback has
     /// returned: doing it inside Drop leaves shortcuts with placeholder icons.
     pending_external_drops: Vec<PathBuf>,
+    /// Previous focus state, used to re-scan the vault after external edits
+    /// (e.g. Ctrl+X followed by a paste in Explorer).
+    window_active: bool,
     /// Grid scroll offset as of the last painted frame; a Ctrl+wheel event is
     /// not allowed to move the view (it zooms the icons instead).
     saved_grid_offset: Point<Pixels>,
@@ -405,6 +412,7 @@ impl DeskNestView {
             category_scroll: ScrollHandle::new(),
             settings_shared: Rc::new(RefCell::new(SettingsBridge::default())),
             pending_external_drops: Vec::new(),
+            window_active: window.is_window_active(),
             saved_grid_offset: point(px(0.), px(0.)),
             hover_cursor: None,
             animating: false,
@@ -450,6 +458,12 @@ impl DeskNestView {
             self.import_external_paths(paths, cx);
             dirty = true;
         }
+        let active_now = window.is_window_active();
+        if active_now && !self.window_active {
+            self.refresh_from_disk(false, cx);
+            dirty = true;
+        }
+        self.window_active = active_now;
 
         if (self.services.take_show_request)() {
             self.show_dock(cx);
@@ -1116,6 +1130,7 @@ impl DeskNestView {
         &mut self,
         item_id: &str,
         event: &MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let order: Vec<String> = self.items.iter().map(|item| item.id.clone()).collect();
@@ -1134,6 +1149,7 @@ impl DeskNestView {
             position: event.position,
             suppress_click: control || shift,
         });
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -1252,6 +1268,15 @@ impl DeskNestView {
     }
 
     fn import_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.import_external_paths_with(paths, false, cx);
+    }
+
+    fn import_external_paths_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        copy_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         let existing: Vec<PathBuf> = paths.into_iter().filter(|path| path.exists()).collect();
         if existing.is_empty() {
             self.show_toast("只支持拖入本地文件或文件夹".to_owned());
@@ -1262,7 +1287,7 @@ impl DeskNestView {
         let result = {
             let env = self.services.vault_env.as_ref();
             let mut vault = Vault::new(&mut self.store, env);
-            let result = vault.import_paths(&existing, &category, false);
+            let result = vault.import_paths(&existing, &category, copy_only);
             if category == "favorites" && !result.imported.is_empty() {
                 let ids: Vec<String> = result.imported.iter().map(|item| item.id.clone()).collect();
                 let _ = vault.move_items_to_category(&ids, "favorites");
@@ -1316,6 +1341,172 @@ impl DeskNestView {
             }
         }
         cx.notify();
+    }
+
+    /// Re-scans vault files so externally moved / deleted files are marked
+    /// missing. F5 uses this, and it also runs when the dock regains focus.
+    fn refresh_from_disk(&mut self, announce: bool, cx: &mut Context<Self>) {
+        let result = {
+            let env = self.services.vault_env.as_ref();
+            let mut vault = Vault::new(&mut self.store, env);
+            vault.reconcile()
+        };
+        self.rebuild_items(true);
+        if announce {
+            match result {
+                Ok(_) => self.show_toast("已刷新".to_owned()),
+                Err(err) => self.show_toast(format!("刷新失败：{err}")),
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_all_items(&mut self, cx: &mut Context<Self>) {
+        self.selected = self.items.iter().map(|item| item.id.clone()).collect();
+        self.last_selected_id = self
+            .items
+            .last()
+            .map(|item| item.id.clone())
+            .unwrap_or_default();
+        cx.notify();
+    }
+
+    fn selected_vault_paths(&self) -> Vec<PathBuf> {
+        self.selected_ids()
+            .iter()
+            .filter_map(|id| {
+                self.store
+                    .state
+                    .items
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .and_then(|item| self.store.vault_path(item))
+            })
+            .collect()
+    }
+
+    /// Explorer-style Ctrl+C / Ctrl+X: put the vault paths on the system
+    /// clipboard as a CF_HDROP file list, optionally with the move effect.
+    fn copy_selected_to_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let paths = self.selected_vault_paths();
+        if paths.is_empty() {
+            self.show_toast("请先选中图标".to_owned());
+            cx.notify();
+            return;
+        }
+        if (self.services.clipboard_write_files)(&paths, cut) {
+            self.show_toast(format!(
+                "已{} {} 个图标",
+                if cut { "剪切" } else { "复制" },
+                paths.len()
+            ));
+        } else {
+            self.show_toast("无法写入系统剪贴板".to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Explorer-style Ctrl+V: import files copied / cut in Explorer (or
+    /// another app) into the current category. Copy clips stay copy-only;
+    /// cut clips move their sources as usual.
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some((paths, move_files)) = (self.services.clipboard_read_files)() else {
+            self.show_toast("剪贴板里没有文件".to_owned());
+            cx.notify();
+            return;
+        };
+        if paths.is_empty() {
+            self.show_toast("剪贴板里没有文件".to_owned());
+            cx.notify();
+            return;
+        }
+        let data_dir = self.store.data_dir().to_path_buf();
+        if paths.iter().all(|path| path.starts_with(&data_dir)) {
+            self.show_toast("这些文件已经在桌匣里了".to_owned());
+            cx.notify();
+            return;
+        }
+        self.import_external_paths_with(paths, !move_files, cx);
+    }
+
+    /// Windows / Explorer keyboard conventions for icon operations.
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.is_held {
+            return;
+        }
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let modifiers = &event.keystroke.modifiers;
+        if self.dialog.is_some() {
+            if key == "escape" && !modifiers.control && !modifiers.alt {
+                self.dialog = None;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if modifiers.alt {
+            return;
+        }
+        if modifiers.control {
+            if modifiers.shift {
+                if key == "n" {
+                    self.open_add_category_dialog(window, cx);
+                }
+                return;
+            }
+            match key.as_str() {
+                "a" => self.select_all_items(cx),
+                "c" => self.copy_selected_to_clipboard(false, cx),
+                "x" => self.copy_selected_to_clipboard(true, cx),
+                "v" => self.paste_clipboard(cx),
+                _ => {}
+            }
+            return;
+        }
+        match key.as_str() {
+            "f2" => {
+                if let Some(id) = self.selected_ids().first().cloned() {
+                    self.on_menu_command(MenuCommand::RenameItem(id), window, cx);
+                } else {
+                    self.show_toast("请先选中一个图标".to_owned());
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if modifiers.shift {
+                    self.show_toast(
+                        "Shift+Delete 永久删除未启用，请用 Delete 移到回收站".to_owned(),
+                    );
+                    cx.notify();
+                } else {
+                    let ids = self.selected_ids();
+                    if ids.is_empty() {
+                        self.show_toast("请先选中一个图标".to_owned());
+                        cx.notify();
+                    } else {
+                        self.on_menu_command(MenuCommand::Delete(ids), window, cx);
+                    }
+                }
+            }
+            "enter" => {
+                for id in self.selected_ids() {
+                    self.launch_item(&id, cx);
+                }
+            }
+            "f5" => self.refresh_from_disk(true, cx),
+            "escape" if !self.selected.is_empty() => {
+                self.selected.clear();
+                self.last_selected_id.clear();
+                self.press = None;
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     fn launch_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
@@ -1659,7 +1850,7 @@ impl DeskNestView {
         cx.notify();
     }
 
-    fn confirm_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -1763,6 +1954,7 @@ impl DeskNestView {
             }
             Dialog::CloseChoice => {}
         }
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -2695,8 +2887,8 @@ impl DeskNestView {
                     .h(px(metrics.height))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                            this.on_tile_primary_down(&down_id, event, cx);
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.on_tile_primary_down(&down_id, event, window, cx);
                         }),
                     )
                     .on_mouse_up(
@@ -3311,8 +3503,9 @@ impl DeskNestView {
                                     .secondary()
                                     .small()
                                     .label("取消")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.dialog = None;
+                                        window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     })),
                             )
@@ -3389,8 +3582,9 @@ impl DeskNestView {
                                             .small()
                                             .label("取消")
                                             .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _window, cx| {
+                                                |this, _: &ClickEvent, window, cx| {
                                                     this.dialog = None;
+                                                    window.focus(&this.focus_handle, cx);
                                                     cx.notify();
                                                 },
                                             )),
@@ -3471,6 +3665,9 @@ impl Render for DeskNestView {
             .overflow_hidden()
             .on_action(cx.listener(|this, action: &MenuCommand, window, cx| {
                 this.on_menu_command(action.clone(), window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key_down(event, window, cx);
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.queue_external_drop(paths.paths().to_vec(), cx);

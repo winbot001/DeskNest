@@ -34,7 +34,7 @@ mod shell;
 mod tray;
 mod vaultenv;
 
-pub use drag::drag_files_out;
+pub use drag::{clipboard_read_files, clipboard_write_files, drag_files_out};
 pub use icons::{extract_icon_png, shortcut_info, write_placeholder_png};
 pub use shell::{
     SingleInstance, acquire_single_instance, autostart_command, autostart_enabled, cursor_position,
