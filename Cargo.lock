@@ -1221,6 +1221,7 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -1228,8 +1229,10 @@ name = "desknest-platform-win"
 version = "0.2.0"
 dependencies = [
  "desknest-core",
+ "png",
  "raw-window-handle",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

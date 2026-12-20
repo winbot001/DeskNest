@@ -28,6 +28,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+mod drag;
+mod icons;
+mod shell;
+mod tray;
+mod vaultenv;
+
+pub use drag::drag_files_out;
+pub use icons::{extract_icon_png, shortcut_info, write_placeholder_png};
+pub use shell::{
+    SingleInstance, acquire_single_instance, autostart_command, autostart_enabled, cursor_position,
+    desktop_dirs, hide_window, is_window_shown, mouse_buttons_down, notify_existing_instance,
+    raise_window, recycle_paths, set_autostart, set_window_rect, show_and_activate,
+    show_in_explorer, take_show_request, work_area_at,
+};
+pub use tray::{install_tray, remove_tray, take_tray_commands, update_tray_state};
+pub use vaultenv::Win32VaultEnv;
+
+/// NUL-terminated UTF-16 encoding of `text`.
+pub(crate) fn wide_str(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// Current local wall-clock time via `GetLocalTime` (no time-zone SQL or WMI).
 pub fn local_now() -> LocalTime {
     let t = unsafe { GetLocalTime() };
@@ -296,6 +318,13 @@ unsafe extern "system" fn desknest_subclass_proc(
     let Some(state) = state else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
+    if msg == tray::TRAY_CALLBACK_MESSAGE {
+        tray::handle_tray_message(hwnd, lparam);
+        return LRESULT(0);
+    }
+    if shell::handle_instance_message(msg) {
+        return LRESULT(0);
+    }
     if msg == WM_NCLBUTTONDBLCLK && wparam.0 as u32 == HTCAPTION {
         // A dock does not maximize on a double-clicked title bar. Answered
         // before GPUI's own procedure sees it: that one toggles maximize

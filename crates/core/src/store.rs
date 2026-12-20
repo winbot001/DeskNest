@@ -36,10 +36,10 @@ impl From<io::Error> for StoreError {
 }
 
 pub struct Store {
-    data_dir: PathBuf,
-    vault_dir: PathBuf,
-    icons_dir: PathBuf,
-    raw: Value,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) vault_dir: PathBuf,
+    pub(crate) icons_dir: PathBuf,
+    pub(crate) raw: Value,
     pub state: AppState,
 }
 
@@ -92,8 +92,33 @@ impl Store {
         &self.vault_dir
     }
 
-    fn data_file(&self) -> PathBuf {
+    pub(crate) fn data_file(&self) -> PathBuf {
         self.data_dir.join("data.json")
+    }
+
+    /// Persists the whole in-memory state (categories, items and flags) into
+    /// the latest `data.json` on disk, keeping foreign top-level keys intact.
+    pub fn save(&mut self) -> io::Result<()> {
+        let mut fresh = self.fresh_raw();
+        let Some(root) = fresh.as_object_mut() else {
+            return Err(io::Error::other("data.json 根节点不是对象"));
+        };
+        if let Some(state_raw) = state_to_raw(&self.state).as_object() {
+            for (key, value) in state_raw {
+                root.insert(key.clone(), value.clone());
+            }
+        }
+        self.write_atomic(&fresh)?;
+        self.raw = fresh;
+        self.state.schema_version = SCHEMA_VERSION;
+        Ok(())
+    }
+
+    /// Mutates the in-memory state and saves it. The mutation is kept in memory
+    /// even when writing fails.
+    pub fn update_state<F: FnOnce(&mut AppState)>(&mut self, change: F) -> io::Result<()> {
+        change(&mut self.state);
+        self.save()
     }
 
     /// Absolute path of an item's cached icon, if the cache path stays inside
@@ -210,13 +235,13 @@ impl Store {
 
     /// Latest document from disk (another process may have saved since we
     /// opened it), falling back to the in-memory copy.
-    fn fresh_raw(&self) -> Value {
+    pub(crate) fn fresh_raw(&self) -> Value {
         read_json(&self.data_file())
             .filter(Value::is_object)
             .unwrap_or_else(|| self.raw.clone())
     }
 
-    fn write_atomic(&self, value: &Value) -> io::Result<()> {
+    pub(crate) fn write_atomic(&self, value: &Value) -> io::Result<()> {
         let payload = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
         let tmp = self.data_dir.join("data.json.tmp");
         {

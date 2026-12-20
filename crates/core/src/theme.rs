@@ -3,6 +3,20 @@
 
 pub const ACCENT: u32 = 0x0A84FF;
 
+/// Palette offered for new categories and the "更改颜色" picker.
+pub const CATEGORY_COLORS: [u32; 6] = [0x0A84FF, 0x30D158, 0xFF9F0A, 0xBF5AF2, 0xFF375F, 0xFFD60A];
+
+/// Formats `0xRRGGBB` as `#RRGGBB` for storage in `data.json`.
+pub fn format_hex_color(color: u32) -> String {
+    format!("#{:06X}", color & 0x00FF_FFFF)
+}
+
+/// Default colour string for a newly created category: the palette entries
+/// are handed out in order of the existing category count.
+pub fn default_category_color(category_count: usize) -> String {
+    format_hex_color(CATEGORY_COLORS[category_count % CATEGORY_COLORS.len()])
+}
+
 const DEFAULT_CATEGORY_COLORS: [(&str, u32); 6] = [
     ("favorites", 0x0A84FF),
     ("software", 0xFF375F),
