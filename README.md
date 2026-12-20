@@ -1,6 +1,8 @@
 # 桌匣 DeskNest
 
-Windows 10/11 桌面图标聚合悬浮框，采用 macOS 风格的深色不透明界面：Finder 式分类侧栏、SF 风格分类图标、启动台式图标网格和 Dock 式悬停放大。按分类收纳文件与快捷方式；拖入会真实移动文件，拖出默认移动，按住 Ctrl 拖出则复制。
+Windows 10/11 桌面图标聚合悬浮框，采用 macOS 风格的深色磨砂玻璃界面：Finder 式分类侧栏、SF 风格分类图标、启动台式图标网格和 Dock 式悬停放大。按分类收纳文件与快捷方式；拖入会真实移动文件，拖出默认移动，按住 Ctrl 拖出则复制。
+
+> **下载最新版（免编译）**：[DeskNest v0.2.0 便携版](https://github.com/winbot001/DeskNest/releases/tag/v0.2.0) — 解压 `DeskNest-v0.2.0-win-portable.zip` 后运行 `DeskNest.exe`。这个构建（main @ 51eefec，2026-12-20）包含磨砂玻璃主题、设置弹窗 / 玻璃透明度滑杆、拖入文件修复和跨盘真实移动修复；旧的 Python 版仍在 [v1.0.0](https://github.com/winbot001/DeskNest/releases/tag/v1.0.0)。
 
 ## 功能
 
