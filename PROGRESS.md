@@ -1,7 +1,21 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、以及磨砂玻璃生效设置（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置，以及设置入口 / 玻璃不透明度（见下）。
+
+## 2026-12-20 · 设置入口（标题栏齿轮）+ 设置面板 + 可调玻璃不透明度
+
+- **入口**：标题栏右侧、折叠按钮与 × 之间新增齿轮 `IconName::Settings`（`btn-settings`，tooltip“设置”），点击 `open_settings_dialog`。另外“设置 → 个性化 → 颜色 → 透明效果”是 Windows 系统设置，不是本应用的设置。
+- **设置面板**：新增 `Dialog::Settings` 自绘模态（标题“设置”，页脚只有“完成”）。窗口高度 < 560 逻辑像素时，打开时 `window.resize(width, 560)` 临时加高（记录 `settings_expanded_from`；`update_window_state` 在此期间跳过，不把临时高度写进 data.json）；对话框通过任何方式关闭后，`on_frame` 恢复原高度。面板 body 为 `settings-body`（`max_h = viewport-140`、`overflow_y_scroll`、`settings_scroll`），内容多也能滚动。`auto_hide_tick` 在任意 dialog 打开时暂停隐藏，避免鼠标移开去读设置时窗口缩走。
+- **设置项**：
+  - 窗口：始终置顶、靠近边缘自动隐藏、开机启动（按钮显示“已开启/已关闭”，点击即切并立即保存）；
+  - 图标与常用：常用显示数量 6 / 12 / 18 / 24 分段按钮；图标大小 − / 跟随桌面 / ＋（复用 `zoom_icon_size`，调整后重置网格并 `persist_flags_now`）；
+  - 外观：主题“深色磨砂玻璃（Acrylic）”；读取 Windows“透明效果”注册表值显示 已开启/未开启，按钮打开 `ms-settings:colors`；**玻璃不透明度 65% ±5% 按钮（更透明 −5% / 更不透明 +5%，范围 20–100%）**；
+  - 数据：打开数据目录。
+- **玻璃不透明度**：`WindowState` 新增 `glass_opacity: i32`（默认 65，解析 clamp 20..100；旧 data.json 缺字段时用默认值；随现有窗口状态一起保存）。UI 用 `t = glass_opacity / 100` 计算 tint：根顶 `0.04+0.40t`、根底 `0.025+0.30t`、标题栏 `0.102+0.52t`、侧栏 `0.074+0.44t`、番茄钟面板 `0.101+0.46t`（t=0.65 时即原先把 0.30/0.22/0.44/0.36/0.40）；toast（0.84）与 dialog（0.90）保持固定以保证可读性。
+- 平台层新增 `transparency_effects_enabled()`（读 HKCU Themes\Personalize\EnableTransparency）与 `open_transparency_settings()`（`cmd /C start ms-settings:colors`），经 Services 注入 UI；Cargo 无新依赖。
+- 验证（实测 profile，debug）：在 1897×191 的矮窗口点齿轮 → 窗口临时变为 560 逻辑高，设置页全部区块可见（`docs/settings-page.png`）；点“更透明 −5%” → 测试 data.json `window.glass_opacity` 65→60，玻璃更透（`settings-opacity-60b.png`）；点“完成” → 对话框关闭、窗口回到 298 物理高，data.json `window.height` 仍为 191（临时高度未写入）。`fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 60 项全过。
+- 已重新打包并启动 release（PID 40832）：`desknest.exe` SHA-256 `C1D6F68DCE7998380651AC8D7AB99834B809A915B446CA85AAC32FDE77AE0929`；zip SHA-256 `797194B1BAA3BF67742BCFCB193F289EE237640D7F1116404994697113511C9D`。
 
 ## 2026-12-20 · 磨砂玻璃真正生效：打开 Windows「透明效果」
 

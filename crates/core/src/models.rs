@@ -90,6 +90,8 @@ pub struct WindowState {
     pub sidebar_collapsed: bool,
     pub auto_hide_enabled: bool,
     pub topmost: bool,
+    /// Overall opacity (percent) of the translucent glass tint layers.
+    pub glass_opacity: i32,
 }
 
 impl Default for WindowState {
@@ -104,6 +106,7 @@ impl Default for WindowState {
             sidebar_collapsed: false,
             auto_hide_enabled: true,
             topmost: true,
+            glass_opacity: 65,
         }
     }
 }
@@ -137,6 +140,8 @@ impl WindowState {
             sidebar_collapsed: boolean(map.get("sidebar_collapsed"), d.sidebar_collapsed),
             auto_hide_enabled: boolean(map.get("auto_hide_enabled"), d.auto_hide_enabled),
             topmost: boolean(map.get("topmost"), d.topmost),
+            glass_opacity: int(map.get("glass_opacity"), d.glass_opacity as i64).clamp(20, 100)
+                as i32,
         }
     }
 
@@ -507,6 +512,7 @@ mod tests {
             sidebar_collapsed: false,
             auto_hide_enabled: true,
             topmost: false,
+            glass_opacity: 65,
         };
         let value = w.to_value();
         assert_eq!(value["x"], 676);

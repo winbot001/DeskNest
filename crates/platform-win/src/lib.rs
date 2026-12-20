@@ -39,8 +39,9 @@ pub use icons::{extract_icon_png, shortcut_info, write_placeholder_png};
 pub use shell::{
     SingleInstance, acquire_single_instance, autostart_command, autostart_enabled, cursor_position,
     desktop_dirs, hide_window, is_window_shown, mouse_buttons_down, notify_existing_instance,
-    raise_window, recycle_paths, set_acrylic_backdrop, set_autostart, set_window_rect,
-    show_and_activate, show_in_explorer, take_show_request, work_area_at,
+    open_transparency_settings, raise_window, recycle_paths, set_acrylic_backdrop, set_autostart,
+    set_window_rect, show_and_activate, show_in_explorer, take_show_request,
+    transparency_effects_enabled, work_area_at,
 };
 pub use tray::{install_tray, remove_tray, take_tray_commands, update_tray_state};
 pub use vaultenv::Win32VaultEnv;

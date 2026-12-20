@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-    RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -446,4 +446,31 @@ pub fn set_acrylic_backdrop(hwnd: HWND) {
             std::mem::size_of::<u32>() as u32,
         );
     }
+}
+
+/// Whether Windows "Transparency effects" is enabled. DWM falls back to a flat
+/// colour for Mica/Acrylic windows while this per-user switch is off.
+pub fn transparency_effects_enabled() -> bool {
+    let mut enabled: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut enabled as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    status == ERROR_SUCCESS && enabled != 0
+}
+
+/// Opens the Windows Colors settings page, where "Transparency effects" lives.
+pub fn open_transparency_settings() {
+    let _ = std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "", "ms-settings:colors"])
+        .creation_flags(0x0800_0000)
+        .spawn();
 }

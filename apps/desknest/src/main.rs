@@ -182,6 +182,8 @@ fn main() {
                                 take_close_request: Box::new(move || {
                                     close_requested.replace(false)
                                 }),
+                                transparency_enabled: platform::transparency_effects_enabled,
+                                open_transparency_settings: platform::open_transparency_settings,
                                 update_tray: platform::update_tray_state,
                                 remove_tray: platform::remove_tray,
                                 set_autostart: Box::new(move |enabled| {
