@@ -3,6 +3,15 @@
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
 > `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
 
+## 2026-12-20 · 去掉标题栏关闭按钮；唯一退出入口改为托盘右键菜单
+
+- 用户截图指出标题栏右上的 `×`，要求去掉：“唯一退出入口是右键托盘图标的入口”。
+- `crates/ui/src/lib.rs`：删除标题栏的 `btn-close`（`IconName::X`）、`open_close_dialog`、`Dialog::CloseChoice` 枚举及其自绘对话框（“取消 / 最小化到托盘 / 退出程序”）整段渲染；`confirm_dialog` 的对应分支一并删除。标题栏右侧现在只剩 pin / 最小化 / 折叠 / 设置齿轮，没有 ×。
+- `WM_CLOSE`/`take_close_request` 不再弹确认：置 `self.dialog = None` 后 `self.hide_dock(cx)`，即 Alt+F4 / 系统关闭只把窗口收进托盘，**不会退出进程**。唯一退出入口是 `crates/platform-win/src/tray.rs` 的右键菜单项 `ID_QUIT` → “退出桌匣” → `TrayCommand::Quit` → `quit_app`（现有）；左键托盘图标仍是显示/隐藏。设置弹窗的 × / “完成”只关设置弹窗。
+- README 更新：删除旧“关闭确认”说明/截图引用，写明无标题栏 ×、Alt+F4 只到托盘、唯一退出入口是右键托盘 → 退出桌匣。旧的 `docs/close-choice-dialog.png` / `close-autohidden-recovery.png` 不再被 README 引用。
+- `fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。release 重新打包并启动；最终哈希见下。
+- 重新打包并启动 release（PID 40392）：exe SHA-256 `D27458B512C86844C4F357861D7E5FD3081BF47323CA50F1305BD9A2B5ED639E`；zip 10,690,448 字节，SHA-256 `230056A8FF073AE7CF604B14245E10C4C41C3F4F49269C373DFFD0DF1AF56D10`。v0.2.0 Release 附件与 tag 同步更新到此次构建。
+
 ## 2026-12-20 · 修复“透明度 0%（显示完全不透明）仍有透色 / 颜色区分”
 
 - 用户反馈 `glass_opacity=100`（滑块显示玻璃透明度 0%）时仍看到颜色区分。检查旧 alpha 公式：`t=1` 时 root_top `.462`、root_bottom `.338`、titlebar `.677`、sidebar `.554`、panel `.615`，toast `.84`、dialog `.90` —— 全都不到 1.0，所以实际上仍然透出 Acrylic 背景；滑块提示“完全不透明”不准确。

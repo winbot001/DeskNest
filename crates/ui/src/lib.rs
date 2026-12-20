@@ -264,9 +264,6 @@ enum Dialog {
     DeleteItems {
         ids: Vec<String>,
     },
-    /// The window close button was pressed: let the user choose between
-    /// minimizing to the tray and quitting.
-    CloseChoice,
 }
 
 /// A left press that may become a drag-out or a click on release.
@@ -470,18 +467,11 @@ impl DeskNestView {
             dirty = true;
         }
         if (self.services.take_close_request)() {
-            // WM_CLOSE can arrive while the dock is only a hidden auto-hide
-            // strip or hidden in the tray. Bring the real window (and its
-            // dialog) back on-screen instead of showing the prompt off-screen.
-            if self.auto_hide_hidden {
-                self.restore_auto_hide();
-            }
-            if !(self.services.window_shown)() {
-                (self.services.show_window)();
-            }
-            self.ensure_dock_on_screen();
-            self.dialog = Some(Dialog::CloseChoice);
-            dirty = true;
+            // The dock has no close / quit button. WM_CLOSE (Alt+F4) only
+            // sends it to the tray; the tray menu's "退出桌匣" is the single
+            // quit entry.
+            self.dialog = None;
+            self.hide_dock(cx);
         }
         for command in (self.services.take_tray_commands)() {
             self.handle_tray_command(command, window, cx);
@@ -1978,7 +1968,6 @@ impl DeskNestView {
                     self.show_toast(format!("已删除 {} 个图标到回收站", deleted.len()));
                 }
             }
-            Dialog::CloseChoice => {}
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -2164,11 +2153,6 @@ impl DeskNestView {
             }
             MenuCommand::Noop => {}
         }
-        cx.notify();
-    }
-
-    fn open_close_dialog(&mut self, cx: &mut Context<Self>) {
-        self.dialog = Some(Dialog::CloseChoice);
         cx.notify();
     }
 
@@ -2583,15 +2567,6 @@ impl DeskNestView {
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_settings_window(window, cx)
                         }),
-                    ))
-                    .child(title_button(
-                        "btn-close",
-                        IconName::X,
-                        16.0,
-                        hex(TEXT_SECONDARY),
-                        false,
-                        "关闭桌匣",
-                        cx.listener(|this, _: &ClickEvent, _window, cx| this.open_close_dialog(cx)),
                     )),
             )
             .into_any_element()
@@ -3502,60 +3477,6 @@ impl DeskNestView {
                     .line_height(relative(1.3))
                     .text_color(hex(TEXT_SECONDARY))
                     .child(format!("将 {} 个图标移到回收站？", ids.len()))
-                    .into_any_element(),
-            ),
-            Dialog::CloseChoice => (
-                "关闭桌匣".to_owned(),
-                "",
-                div()
-                    .v_flex()
-                    .w_full()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(relative(1.35))
-                            .text_color(hex(TEXT_SECONDARY))
-                            .child("要最小化到托盘，还是退出桌匣？"),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .w_full()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                Button::new("close-cancel")
-                                    .secondary()
-                                    .small()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.dialog = None;
-                                        window.focus(&this.focus_handle, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("close-minimize")
-                                    .secondary()
-                                    .small()
-                                    .label("最小化到托盘")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.dialog = None;
-                                        this.hide_dock(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("close-quit")
-                                    .primary()
-                                    .small()
-                                    .label("退出程序")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.dialog = None;
-                                        this.quit_app(window, cx);
-                                    })),
-                            ),
-                    )
                     .into_any_element(),
             ),
         };
