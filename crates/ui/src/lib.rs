@@ -31,6 +31,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Theme, ThemeMode,
@@ -38,8 +39,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use menu::MenuCommand;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -70,9 +73,8 @@ const POMODORO_PANEL_WIDTH: f32 = 300.0;
 // stay more opaque so content remains readable.
 const GLASS_TOAST: f32 = 0.84;
 const GLASS_DIALOG: f32 = 0.90;
-const GLASS_OPACITY_MIN: i32 = 20;
+const GLASS_OPACITY_MIN: i32 = 0;
 const GLASS_OPACITY_MAX: i32 = 100;
-const GLASS_OPACITY_STEP: i32 = 5;
 
 /// UI wake-up interval: drives the clock, the Pomodoro countdown and the
 /// window-state persistence debounce.
@@ -207,6 +209,8 @@ pub struct Services {
     pub transparency_enabled: fn() -> bool,
     /// Opens the Windows Colors settings page (transparency toggle lives there).
     pub open_transparency_settings: fn(),
+    /// Frameless/backdrop setup for the separate settings popup window.
+    pub setup_secondary_window: fn(&mut Window),
     /// Mirrors window/toggle state to the native tray menu.
     pub update_tray: fn(TrayState),
     /// Removes the tray icon before quitting.
@@ -256,8 +260,6 @@ enum Dialog {
     DeleteItems {
         ids: Vec<String>,
     },
-    /// The in-app settings sheet opened from the titlebar gear.
-    Settings,
     /// The window close button was pressed: let the user choose between
     /// minimizing to the tray and quitting.
     CloseChoice,
@@ -315,10 +317,8 @@ pub struct DeskNestView {
 
     grid_scroll: ScrollHandle,
     category_scroll: ScrollHandle,
-    settings_scroll: ScrollHandle,
-    /// Original window height while the settings sheet temporarily enlarges a
-    /// very short dock so more than one row is visible.
-    settings_expanded_from: Option<f32>,
+    /// Shared state between the dock and its separate settings popup window.
+    settings_shared: SettingsHandle,
     /// Grid scroll offset as of the last painted frame; a Ctrl+wheel event is
     /// not allowed to move the view (it zooms the icons instead).
     saved_grid_offset: Point<Pixels>,
@@ -399,8 +399,7 @@ impl DeskNestView {
             expanded_height: saved.height as f32,
             grid_scroll: ScrollHandle::new(),
             category_scroll: ScrollHandle::new(),
-            settings_scroll: ScrollHandle::new(),
-            settings_expanded_from: None,
+            settings_shared: Rc::new(RefCell::new(SettingsBridge::default())),
             saved_grid_offset: point(px(0.), px(0.)),
             hover_cursor: None,
             animating: false,
@@ -409,6 +408,7 @@ impl DeskNestView {
             pending_window: None,
             dirty_since: None,
         };
+        view.settings_shared.borrow_mut().snapshot = view.settings_snapshot();
 
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -437,13 +437,8 @@ impl DeskNestView {
         self.last_frame = frame_now;
         let mut dirty = false;
 
-        if let Some(height) = self.settings_expanded_from.take() {
-            if !matches!(self.dialog, Some(Dialog::Settings)) {
-                let width = window.bounds().size.width;
-                window.resize(size(width, px(height)));
-            } else {
-                self.settings_expanded_from = Some(height);
-            }
+        if self.pump_settings_commands(window, cx) {
+            dirty = true;
         }
 
         if (self.services.take_show_request)() {
@@ -504,6 +499,7 @@ impl DeskNestView {
             dirty = true;
         }
         self.sync_tray();
+        self.sync_settings_snapshot();
         if dirty {
             cx.notify();
         }
@@ -522,7 +518,7 @@ impl DeskNestView {
     /// Debounced persistence of position, size, zoom, sidebar and topmost.
     /// Returns `true` when a toast should be shown.
     fn update_window_state(&mut self, window: &mut Window, now: Instant) -> bool {
-        if self.folding || self.auto_hide_hidden || self.settings_expanded_from.is_some() {
+        if self.folding || self.auto_hide_hidden {
             return false;
         }
         let candidate = self.current_window_state(window);
@@ -641,6 +637,9 @@ impl DeskNestView {
     }
 
     fn hide_dock(&mut self, cx: &mut Context<Self>) {
+        // The settings popup belongs to the dock: minimizing the dock to the
+        // tray must not leave the popup floating without its owner.
+        self.settings_shared.borrow_mut().close_requested = true;
         self.restore_auto_hide();
         (self.services.hide_window)();
         self.hover_cursor = None;
@@ -802,7 +801,7 @@ impl DeskNestView {
         }
         // Never slide the window away while a modal (settings, rename, …) is
         // open: moving the pointer to read it must not hide what is being read.
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.settings_shared.borrow().open {
             self.auto_hide_next_check = now + Duration::from_millis(400);
             return false;
         }
@@ -861,23 +860,23 @@ impl DeskNestView {
     }
 
     fn glass_root_top(&self) -> f32 {
-        0.04 + 0.40 * self.glass_t()
+        0.462 * self.glass_t()
     }
 
     fn glass_root_bottom(&self) -> f32 {
-        0.025 + 0.30 * self.glass_t()
+        0.338 * self.glass_t()
     }
 
     fn glass_titlebar(&self) -> f32 {
-        0.102 + 0.52 * self.glass_t()
+        0.677 * self.glass_t()
     }
 
     fn glass_sidebar(&self) -> f32 {
-        0.074 + 0.44 * self.glass_t()
+        0.554 * self.glass_t()
     }
 
     fn glass_panel(&self) -> f32 {
-        0.101 + 0.46 * self.glass_t()
+        0.615 * self.glass_t()
     }
 
     fn icon_px(&self) -> f32 {
@@ -1715,7 +1714,7 @@ impl DeskNestView {
                     self.show_toast(format!("已删除 {} 个图标到回收站", deleted.len()));
                 }
             }
-            Dialog::Settings | Dialog::CloseChoice => {}
+            Dialog::CloseChoice => {}
         }
         cx.notify();
     }
@@ -1908,16 +1907,119 @@ impl DeskNestView {
         cx.notify();
     }
 
-    fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let bounds = window.bounds();
-        let height = bounds.size.height.as_f32();
-        if height < 560.0 {
-            self.settings_expanded_from = Some(height);
-            window.resize(size(bounds.size.width, px(560.0)));
+    fn settings_snapshot(&self) -> SettingsSnapshot {
+        SettingsSnapshot {
+            topmost: self.topmost,
+            auto_hide: self.auto_hide_enabled,
+            autostart: self.autostart,
+            favorites_limit: self.store.state.favorites_limit as i64,
+            icon_px: self.icon_px().round() as i32,
+            glass_opacity: self.glass_opacity,
+            transparency_enabled: (self.services.transparency_enabled)(),
         }
-        self.settings_scroll.set_offset(point(px(0.), px(0.)));
-        self.dialog = Some(Dialog::Settings);
-        cx.notify();
+    }
+
+    fn sync_settings_snapshot(&mut self) {
+        let snapshot = self.settings_snapshot();
+        let mut shared = self.settings_shared.borrow_mut();
+        if shared.snapshot != snapshot {
+            shared.snapshot = snapshot;
+        }
+    }
+
+    fn pump_settings_commands(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let commands: Vec<SettingsCommand> = {
+            let mut shared = self.settings_shared.borrow_mut();
+            std::mem::take(&mut shared.commands)
+        };
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                SettingsCommand::ToggleTopmost => self.toggle_topmost(cx),
+                SettingsCommand::ToggleAutoHide => {
+                    self.set_auto_hide_enabled(!self.auto_hide_enabled, cx)
+                }
+                SettingsCommand::ToggleAutostart => self.toggle_autostart(cx),
+                SettingsCommand::SetFavoritesLimit(limit) => self.set_favorites_limit(limit, cx),
+                SettingsCommand::StepIconSize(step) => self.step_icon_size(step, cx),
+                SettingsCommand::FollowDesktopIconSize => self.follow_desktop_icon_size(cx),
+                SettingsCommand::SetGlassOpacity(value) => self.set_glass_opacity(value, cx),
+                SettingsCommand::OpenDataDir => {
+                    let dir = self.store.data_dir().to_path_buf();
+                    (self.services.show_in_explorer)(&dir);
+                }
+                SettingsCommand::OpenTransparencySettings => {
+                    (self.services.open_transparency_settings)()
+                }
+            }
+        }
+        self.sync_settings_snapshot();
+        true
+    }
+
+    fn open_settings_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_shared.borrow().open {
+            let handle = self.settings_shared.borrow().window_handle;
+            if let Some(handle) = handle {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            return;
+        }
+        self.sync_settings_snapshot();
+        {
+            let mut shared = self.settings_shared.borrow_mut();
+            shared.open = true;
+            shared.close_requested = false;
+        }
+
+        let (area_x, area_y, area_w, area_h) = cx
+            .displays()
+            .first()
+            .map(|display| {
+                let bounds = display.visible_bounds();
+                (
+                    bounds.origin.x.as_f32(),
+                    bounds.origin.y.as_f32(),
+                    bounds.size.width.as_f32(),
+                    bounds.size.height.as_f32(),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+        let popup_width = 520.0;
+        let popup_height = 620.0;
+        let popup_bounds = Bounds {
+            origin: point(
+                px(area_x + (area_w - popup_width) / 2.0),
+                px(area_y + (area_h - popup_height) / 2.0),
+            ),
+            size: size(px(popup_width), px(popup_height)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("设置 — 桌匣 DeskNest".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            app_id: Some("desknest.settings".into()),
+            window_background: WindowBackgroundAppearance::MicaBackdrop,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: true,
+            ..Default::default()
+        };
+        let shared = self.settings_shared.clone();
+        let view_shared = shared.clone();
+        let setup_window = self.services.setup_secondary_window;
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            setup_window(window);
+            window.set_window_title("设置 — 桌匣 DeskNest");
+            shared.borrow_mut().window_handle = Some(window.window_handle());
+            cx.new(move |cx| SettingsView::new(view_shared, window, cx))
+        })
+        .detach_and_log_err(cx);
     }
 
     fn set_icon_size_and_reset(&mut self, next: i32, toast: String, cx: &mut Context<Self>) {
@@ -1948,15 +2050,12 @@ impl DeskNestView {
         self.set_icon_size_and_reset(0, format!("图标大小已跟随桌面：{icon}px"), cx);
     }
 
-    fn adjust_glass_opacity(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let next = (self.glass_opacity + delta).clamp(GLASS_OPACITY_MIN, GLASS_OPACITY_MAX);
+    fn set_glass_opacity(&mut self, value: i32, cx: &mut Context<Self>) {
+        let next = value.clamp(GLASS_OPACITY_MIN, GLASS_OPACITY_MAX);
         if next == self.glass_opacity {
             return;
         }
         self.glass_opacity = next;
-        if !self.persist_flags_now() {
-            self.show_toast("保存窗口状态失败".to_owned());
-        }
         cx.notify();
     }
 
@@ -2217,7 +2316,7 @@ impl DeskNestView {
                         false,
                         "设置",
                         cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_settings_dialog(window, cx)
+                            this.open_settings_window(window, cx)
                         }),
                     ))
                     .child(title_button(
@@ -3001,87 +3100,8 @@ impl DeskNestView {
             .into_any_element()
     }
 
-    fn settings_section_heading(text: &'static str) -> AnyElement {
-        div()
-            .pt(px(4.))
-            .text_size(px(11.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hex(TEXT_TERTIARY))
-            .child(text)
-            .into_any_element()
-    }
-
-    fn settings_toggle_row(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        on: bool,
-        cx: &mut Context<Self>,
-        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        let mut button = Button::new(SharedString::from(format!("setting-{id}")))
-            .small()
-            .label(if on { "已开启" } else { "已关闭" });
-        button = if on {
-            button.primary()
-        } else {
-            button.secondary()
-        };
-        let button = button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            action(this, window, cx);
-        }));
-        div()
-            .h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(hex(TEXT_PRIMARY))
-                    .child(label),
-            )
-            .child(div().flex_1())
-            .child(button)
-            .into_any_element()
-    }
-
-    fn settings_action_row(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        button_label: &'static str,
-        cx: &mut Context<Self>,
-        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        let button = Button::new(SharedString::from(format!("setting-{id}")))
-            .small()
-            .secondary()
-            .label(button_label)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                action(this, window, cx);
-            }));
-        div()
-            .h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(hex(TEXT_PRIMARY))
-                    .child(label),
-            )
-            .child(div().flex_1())
-            .child(button)
-            .into_any_element()
-    }
-
-    fn render_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
-        let is_settings = matches!(dialog, Dialog::Settings);
-        let settings_body_max_h =
-            (window.viewport_size().height.as_f32() - 140.0).clamp(40.0, 520.0);
         let (title, ok_label, body): (String, &'static str, AnyElement) = match dialog {
             Dialog::Prompt {
                 kind,
@@ -3200,243 +3220,6 @@ impl DeskNestView {
                     .child(format!("将 {} 个图标移到回收站？", ids.len()))
                     .into_any_element(),
             ),
-            Dialog::Settings => {
-                let mut rows: Vec<AnyElement> = Vec::new();
-
-                rows.push(Self::settings_section_heading("窗口"));
-                rows.push(self.settings_toggle_row(
-                    "topmost",
-                    "始终置顶",
-                    self.topmost,
-                    cx,
-                    |this, _window, cx| this.toggle_topmost(cx),
-                ));
-                rows.push(self.settings_toggle_row(
-                    "auto-hide",
-                    "靠近边缘自动隐藏",
-                    self.auto_hide_enabled,
-                    cx,
-                    |this, _window, cx| {
-                        this.set_auto_hide_enabled(!this.auto_hide_enabled, cx);
-                    },
-                ));
-                rows.push(self.settings_toggle_row(
-                    "autostart",
-                    "开机启动",
-                    self.autostart,
-                    cx,
-                    |this, _window, cx| this.toggle_autostart(cx),
-                ));
-
-                rows.push(Self::settings_section_heading("图标与常用"));
-                let mut limit_buttons: Vec<AnyElement> = Vec::new();
-                for limit in [6usize, 12, 18, 24] {
-                    let chosen = self.store.state.favorites_limit == limit;
-                    let mut button =
-                        Button::new(SharedString::from(format!("setting-fav-{limit}")))
-                            .small()
-                            .label(format!("{limit}"));
-                    button = if chosen {
-                        button.primary()
-                    } else {
-                        button.secondary()
-                    };
-                    let button =
-                        button.on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            this.set_favorites_limit(limit as i64, cx);
-                        }));
-                    limit_buttons.push(button.into_any_element());
-                }
-                rows.push(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(hex(TEXT_PRIMARY))
-                                .child("常用显示数量"),
-                        )
-                        .child(div().flex_1())
-                        .children(limit_buttons)
-                        .into_any_element(),
-                );
-
-                let icon_px = self.icon_px();
-                rows.push(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(hex(TEXT_PRIMARY))
-                                .child(format!("图标大小 {icon_px}px")),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("setting-icon-minus")
-                                .small()
-                                .secondary()
-                                .label("−")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.step_icon_size(-1, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("setting-icon-follow")
-                                .small()
-                                .secondary()
-                                .label("跟随桌面")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.follow_desktop_icon_size(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("setting-icon-plus")
-                                .small()
-                                .secondary()
-                                .label("＋")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.step_icon_size(1, cx);
-                                })),
-                        )
-                        .into_any_element(),
-                );
-
-                rows.push(Self::settings_section_heading("外观"));
-                rows.push(
-                    div()
-                        .w_full()
-                        .text_size(px(13.))
-                        .text_color(hex(TEXT_PRIMARY))
-                        .child("主题：深色磨砂玻璃（Acrylic）")
-                        .into_any_element(),
-                );
-                let transparency = (self.services.transparency_enabled)();
-                rows.push(
-                    div()
-                        .w_full()
-                        .text_size(px(12.))
-                        .line_height(relative(1.3))
-                        .text_color(if transparency {
-                            hex(TEXT_SECONDARY)
-                        } else {
-                            hex(0xFFD60A)
-                        })
-                        .child(if transparency {
-                            "Windows 透明效果已开启"
-                        } else {
-                            "Windows 透明效果未开启，磨砂会显示为纯色"
-                        })
-                        .into_any_element(),
-                );
-                rows.push(self.settings_action_row(
-                    "color-settings",
-                    "透明效果属于系统设置",
-                    "打开系统颜色设置",
-                    cx,
-                    |this, _window, _cx| (this.services.open_transparency_settings)(),
-                ));
-                rows.push(
-                    div()
-                        .v_flex()
-                        .w_full()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .h_flex()
-                                .w_full()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(hex(TEXT_PRIMARY))
-                                        .child("玻璃不透明度"),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(hex(TEXT_SECONDARY))
-                                        .child(format!("{}%", self.glass_opacity)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .w_full()
-                                .gap(px(6.))
-                                .child(
-                                    Button::new("setting-opacity-less")
-                                        .small()
-                                        .secondary()
-                                        .label("更透明 −5%")
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, _window, cx| {
-                                                this.adjust_glass_opacity(-GLASS_OPACITY_STEP, cx);
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    Button::new("setting-opacity-more")
-                                        .small()
-                                        .secondary()
-                                        .label("更不透明 +5%")
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, _window, cx| {
-                                                this.adjust_glass_opacity(GLASS_OPACITY_STEP, cx);
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(hex(TEXT_TERTIARY))
-                                .child(
-                                    "20%–100%；数值越低越通透，标题栏、侧栏与番茄钟面板同步变化。",
-                                ),
-                        )
-                        .into_any_element(),
-                );
-
-                rows.push(Self::settings_section_heading("数据"));
-                rows.push(self.settings_action_row(
-                    "open-data-dir",
-                    "数据目录",
-                    "打开数据目录",
-                    cx,
-                    |this, _window, _cx| {
-                        let dir = this.store.data_dir().to_path_buf();
-                        (this.services.show_in_explorer)(&dir);
-                    },
-                ));
-                rows.push(
-                    div()
-                        .pt(px(6.))
-                        .text_size(px(11.))
-                        .text_color(hex(TEXT_TERTIARY))
-                        .child("DeskNest 0.2.0 · 设置即时生效并自动保存")
-                        .into_any_element(),
-                );
-
-                let body = div()
-                    .id("settings-body")
-                    .v_flex()
-                    .w_full()
-                    .gap(px(10.))
-                    .max_h(px(settings_body_max_h))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.settings_scroll)
-                    .children(rows)
-                    .into_any_element();
-                ("设置".to_owned(), "完成", body)
-            }
             Dialog::CloseChoice => (
                 "关闭桌匣".to_owned(),
                 "",
@@ -3528,33 +3311,35 @@ impl DeskNestView {
                         )
                         .child(body)
                         .when(!ok_label.is_empty(), |this| {
-                            let mut footer = div().h_flex().w_full().justify_end().gap(px(8.));
-                            if !is_settings {
-                                footer = footer.child(
-                                    Button::new("dialog-cancel")
-                                        .secondary()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, _window, cx| {
-                                                this.dialog = None;
-                                                cx.notify();
-                                            },
-                                        )),
-                                );
-                            }
                             this.child(
-                                footer.child(
-                                    Button::new("dialog-ok")
-                                        .primary()
-                                        .small()
-                                        .label(ok_label)
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                this.confirm_dialog(window, cx);
-                                            },
-                                        )),
-                                ),
+                                div()
+                                    .h_flex()
+                                    .w_full()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .child(
+                                        Button::new("dialog-cancel")
+                                            .secondary()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _window, cx| {
+                                                    this.dialog = None;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("dialog-ok")
+                                            .primary()
+                                            .small()
+                                            .label(ok_label)
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.confirm_dialog(window, cx);
+                                                },
+                                            )),
+                                    ),
                             )
                         }),
                 )
@@ -3637,5 +3422,511 @@ impl Render for DeskNestView {
             .when_some(self.render_dialog(window, cx), |this, dialog| {
                 this.child(dialog)
             })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Separate settings popup window
+// ---------------------------------------------------------------------------
+
+/// State mirrored from the dock to the settings popup. The dock remains the
+/// single owner of persisted state; the popup reads this snapshot and queues
+/// [`SettingsCommand`]s that the dock applies on its next frame.
+#[derive(Clone, Debug, PartialEq)]
+struct SettingsSnapshot {
+    topmost: bool,
+    auto_hide: bool,
+    autostart: bool,
+    favorites_limit: i64,
+    icon_px: i32,
+    glass_opacity: i32,
+    transparency_enabled: bool,
+}
+
+impl Default for SettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            topmost: true,
+            auto_hide: true,
+            autostart: false,
+            favorites_limit: 12,
+            icon_px: 48,
+            glass_opacity: 65,
+            transparency_enabled: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SettingsCommand {
+    ToggleTopmost,
+    ToggleAutoHide,
+    ToggleAutostart,
+    SetFavoritesLimit(i64),
+    StepIconSize(i32),
+    FollowDesktopIconSize,
+    SetGlassOpacity(i32),
+    OpenDataDir,
+    OpenTransparencySettings,
+}
+
+#[derive(Default)]
+struct SettingsBridge {
+    snapshot: SettingsSnapshot,
+    commands: Vec<SettingsCommand>,
+    open: bool,
+    window_handle: Option<AnyWindowHandle>,
+    close_requested: bool,
+}
+
+type SettingsHandle = Rc<RefCell<SettingsBridge>>;
+
+struct SettingsView {
+    shared: SettingsHandle,
+    opacity_slider: Entity<SliderState>,
+    _opacity_subscription: Subscription,
+    last_snapshot: SettingsSnapshot,
+}
+
+impl SettingsView {
+    fn new(shared: SettingsHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial = shared.borrow().snapshot.clone();
+        let initial_transparency = (100 - initial.glass_opacity).clamp(0, 100) as f32;
+        let opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(initial_transparency)
+        });
+        let opacity_subscription = cx.subscribe_in(
+            &opacity_slider,
+            window,
+            |this, _, event: &SliderEvent, _, cx| {
+                let SliderEvent::Change(SliderValue::Single(value)) = event else {
+                    return;
+                };
+                let transparency = value.round().clamp(0.0, 100.0) as i32;
+                let opacity = 100 - transparency;
+                {
+                    let mut shared = this.shared.borrow_mut();
+                    if shared.snapshot.glass_opacity == opacity {
+                        return;
+                    }
+                    shared
+                        .commands
+                        .push(SettingsCommand::SetGlassOpacity(opacity));
+                    shared.snapshot.glass_opacity = opacity;
+                }
+                this.last_snapshot = this.shared.borrow().snapshot.clone();
+                cx.notify();
+            },
+        );
+
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.shared.borrow().close_requested {
+                        window.remove_window();
+                        return;
+                    }
+                    let snapshot = this.shared.borrow().snapshot.clone();
+                    if snapshot != this.last_snapshot {
+                        this.last_snapshot = snapshot;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        Self {
+            shared,
+            opacity_slider,
+            _opacity_subscription: opacity_subscription,
+            last_snapshot: initial,
+        }
+    }
+
+    fn send(&self, command: SettingsCommand, cx: &mut Context<Self>) {
+        self.shared.borrow_mut().commands.push(command);
+        cx.notify();
+    }
+
+    fn toggle_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        command: SettingsCommand,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut button = Button::new(SharedString::from(format!("settings-{id}")))
+            .small()
+            .label(if on { "已开启" } else { "已关闭" });
+        button = if on {
+            button.primary()
+        } else {
+            button.secondary()
+        };
+        let button = button.on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+            this.send(command.clone(), cx);
+        }));
+        div()
+            .h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(hex(TEXT_PRIMARY))
+                    .child(label),
+            )
+            .child(div().flex_1())
+            .child(button)
+            .into_any_element()
+    }
+
+    fn action_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        button_label: &'static str,
+        command: SettingsCommand,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let button = Button::new(SharedString::from(format!("settings-{id}")))
+            .small()
+            .secondary()
+            .label(button_label)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.send(command.clone(), cx);
+            }));
+        div()
+            .h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(hex(TEXT_PRIMARY))
+                    .child(label),
+            )
+            .child(div().flex_1())
+            .child(button)
+            .into_any_element()
+    }
+
+    fn section_heading(text: &'static str) -> AnyElement {
+        div()
+            .pt(px(4.))
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(hex(TEXT_TERTIARY))
+            .child(text)
+            .into_any_element()
+    }
+}
+
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        shared.open = false;
+        shared.window_handle = None;
+        shared.close_requested = false;
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.shared.borrow().snapshot.clone();
+        let transparency = (100 - snapshot.glass_opacity).clamp(0, 100);
+
+        let header = div()
+            .h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(46.))
+            .px(px(20.))
+            .gap(px(8.))
+            .items_center()
+            .border_b_1()
+            .border_color(white_alpha(0.08))
+            .child(
+                Icon::new(IconName::Settings)
+                    .with_size(px(17.))
+                    .text_color(hex(ACCENT)),
+            )
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(TEXT_PRIMARY))
+                    .child("设置"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(hex(TEXT_TERTIARY))
+                    .child("桌匣 DeskNest"),
+            )
+            .child(div().flex_1())
+            .child(title_button(
+                "settings-close",
+                IconName::X,
+                16.0,
+                hex(TEXT_SECONDARY),
+                false,
+                "关闭设置",
+                cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                    window.remove_window();
+                }),
+            ));
+
+        let mut rows: Vec<AnyElement> = vec![Self::section_heading("窗口")];
+        rows.push(self.toggle_row(
+            "topmost",
+            "始终置顶",
+            snapshot.topmost,
+            SettingsCommand::ToggleTopmost,
+            cx,
+        ));
+        rows.push(self.toggle_row(
+            "auto-hide",
+            "靠近边缘自动隐藏",
+            snapshot.auto_hide,
+            SettingsCommand::ToggleAutoHide,
+            cx,
+        ));
+        rows.push(self.toggle_row(
+            "autostart",
+            "开机启动",
+            snapshot.autostart,
+            SettingsCommand::ToggleAutostart,
+            cx,
+        ));
+
+        rows.push(Self::section_heading("图标与常用"));
+        let mut limit_buttons: Vec<AnyElement> = Vec::new();
+        for limit in [6i64, 12, 18, 24] {
+            let mut button = Button::new(SharedString::from(format!("settings-fav-{limit}")))
+                .small()
+                .label(format!("{limit}"));
+            button = if snapshot.favorites_limit == limit {
+                button.primary()
+            } else {
+                button.secondary()
+            };
+            let button = button.on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                if this.shared.borrow().snapshot.favorites_limit != limit {
+                    this.send(SettingsCommand::SetFavoritesLimit(limit), cx);
+                }
+            }));
+            limit_buttons.push(button.into_any_element());
+        }
+        rows.push(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(hex(TEXT_PRIMARY))
+                        .child("常用显示数量"),
+                )
+                .child(div().flex_1())
+                .children(limit_buttons)
+                .into_any_element(),
+        );
+        rows.push(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(hex(TEXT_PRIMARY))
+                        .child(format!("图标大小 {}px", snapshot.icon_px)),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("settings-icon-minus")
+                        .small()
+                        .secondary()
+                        .label("−")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.send(SettingsCommand::StepIconSize(-1), cx);
+                        })),
+                )
+                .child(
+                    Button::new("settings-icon-follow")
+                        .small()
+                        .secondary()
+                        .label("跟随桌面")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.send(SettingsCommand::FollowDesktopIconSize, cx);
+                        })),
+                )
+                .child(
+                    Button::new("settings-icon-plus")
+                        .small()
+                        .secondary()
+                        .label("＋")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.send(SettingsCommand::StepIconSize(1), cx);
+                        })),
+                )
+                .into_any_element(),
+        );
+
+        rows.push(Self::section_heading("外观"));
+        rows.push(
+            div()
+                .w_full()
+                .text_size(px(13.))
+                .text_color(hex(TEXT_PRIMARY))
+                .child("主题：深色磨砂玻璃（Acrylic）")
+                .into_any_element(),
+        );
+        rows.push(
+            div()
+                .w_full()
+                .text_size(px(12.))
+                .text_color(if snapshot.transparency_enabled {
+                    hex(TEXT_SECONDARY)
+                } else {
+                    hex(0xFFD60A)
+                })
+                .child(if snapshot.transparency_enabled {
+                    "Windows 透明效果已开启"
+                } else {
+                    "Windows 透明效果未开启，磨砂会显示为纯色"
+                })
+                .into_any_element(),
+        );
+        rows.push(self.action_row(
+            "color-settings",
+            "透明效果属于系统设置",
+            "打开系统颜色设置",
+            SettingsCommand::OpenTransparencySettings,
+            cx,
+        ));
+        rows.push(
+            div()
+                .v_flex()
+                .w_full()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(hex(TEXT_PRIMARY))
+                                .child("玻璃透明度"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(hex(TEXT_SECONDARY))
+                                .child(format!("{transparency}%")),
+                        ),
+                )
+                .child(
+                    div().w_full().child(
+                        Slider::new(&self.opacity_slider)
+                            .horizontal()
+                            .accessibility_label("玻璃透明度")
+                            .bg(hex(ACCENT))
+                            .text_color(hex(TEXT_PRIMARY)),
+                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .text_color(hex(TEXT_TERTIARY))
+                        .child("0% = 完全不透明（最深） · 100% = 全透明（只保留磨砂背景）"),
+                )
+                .into_any_element(),
+        );
+
+        rows.push(Self::section_heading("数据"));
+        rows.push(self.action_row(
+            "open-data-dir",
+            "数据目录",
+            "打开数据目录",
+            SettingsCommand::OpenDataDir,
+            cx,
+        ));
+
+        let body = div()
+            .id("settings-body")
+            .v_flex()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .gap(px(9.))
+            .px(px(22.))
+            .pt(px(12.))
+            .pb(px(10.))
+            .overflow_y_scroll()
+            .children(rows);
+
+        let footer = div()
+            .h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(52.))
+            .px(px(22.))
+            .items_center()
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(white_alpha(0.06))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(hex(TEXT_TERTIARY))
+                    .child("更改即时生效并自动保存"),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("settings-done")
+                    .primary()
+                    .small()
+                    .label("完成")
+                    .on_click(cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                        window.remove_window();
+                    })),
+            );
+
+        div()
+            .id("settings-root")
+            .v_flex()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family("Microsoft YaHei UI")
+            .text_color(hex(TEXT_PRIMARY))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(hex(WINDOW_BG_TOP).opacity(0.92), 0.),
+                linear_color_stop(hex(WINDOW_BG_BOTTOM).opacity(0.90), 1.),
+            ))
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }

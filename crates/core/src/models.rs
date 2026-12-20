@@ -90,7 +90,8 @@ pub struct WindowState {
     pub sidebar_collapsed: bool,
     pub auto_hide_enabled: bool,
     pub topmost: bool,
-    /// Overall opacity (percent) of the translucent glass tint layers.
+    /// Overall opacity (0–100) of the translucent glass tint layers. The
+    /// settings popup shows it as transparency: `100 - glass_opacity`.
     pub glass_opacity: i32,
 }
 
@@ -140,7 +141,7 @@ impl WindowState {
             sidebar_collapsed: boolean(map.get("sidebar_collapsed"), d.sidebar_collapsed),
             auto_hide_enabled: boolean(map.get("auto_hide_enabled"), d.auto_hide_enabled),
             topmost: boolean(map.get("topmost"), d.topmost),
-            glass_opacity: int(map.get("glass_opacity"), d.glass_opacity as i64).clamp(20, 100)
+            glass_opacity: int(map.get("glass_opacity"), d.glass_opacity as i64).clamp(0, 100)
                 as i32,
         }
     }
@@ -530,6 +531,14 @@ mod tests {
                 WINDOW_MIN_HEIGHT,
             ),
             compact
+        );
+        let fully_transparent = WindowState {
+            glass_opacity: 0,
+            ..w.clone()
+        };
+        assert_eq!(
+            WindowState::from_raw(Some(&fully_transparent.to_value())).glass_opacity,
+            0
         );
         let none = WindowState { x: None, ..w };
         assert!(none.to_value()["x"].is_null());

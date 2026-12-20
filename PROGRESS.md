@@ -1,7 +1,16 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置，以及设置入口 / 玻璃不透明度（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度，以及独立设置弹窗 / 透明度滑杆（见下）。
+
+## 2026-12-20 · 设置改为独立弹窗；玻璃透明度 0–100% 滑杆
+
+- **独立弹窗**：标题栏齿轮不再打开主窗口内的 `Dialog::Settings`，而是 `open_settings_window` → `gpui_kit::open_window` 新建独立窗口（520×620 逻辑像素、屏幕居中、`app_id="desknest.settings"`、标题“设置 — 桌匣 DeskNest”、MicaBackdrop + `setup_secondary_window` 调 `install_frameless_resize` / `set_acrylic_backdrop`，与桌匣同样的深色 Acrylic 外观）。主窗口不再临时加高；旧 `Dialog::Settings`、`settings_scroll`、`settings_expanded_from` 等内嵌 sheet 代码已删除。
+- **跨窗口状态桥**：`SettingsBridge { snapshot: SettingsSnapshot, commands: Vec<SettingsCommand>, open, window_handle, close_requested }` 放在 `Rc<RefCell<…>>`。`DeskNestView` 仍是唯一状态所有者：`on_frame` 的 `pump_settings_commands` 应用弹窗发来的命令，`sync_settings_snapshot` 每帧写回快照；`SettingsView`（独立 `Render` 根）每 120ms 轮询快照并刷新，`Drop` 时清 `open` / `window_handle` / `close_requested`。齿轮在弹窗已开时用 `AnyWindowHandle::update` → `window.activate_window()` 置前；`hide_dock`（最小化到托盘）先设 `close_requested=true`，由弹窗自己的轮询调用 `window.remove_window()` 关闭（从主窗口 `handle.update` 里直接移除实测无效）；`auto_hide_tick` 在设置弹窗打开期间暂停。弹窗右上角 × 与底部“完成”都 `window.remove_window()`。
+- **设置项**（全部在弹窗）：窗口（始终置顶 / 靠近边缘自动隐藏 / 开机启动）、图标与常用（6/12/18/24 数量、图标大小 −/跟随桌面/＋）、外观（主题、Windows 透明效果状态、打开系统颜色设置、玻璃透明度滑杆）、数据（打开数据目录）。
+- **透明度滑杆**：用 gpui-component `Slider` / `SliderState`（min 0、max 100、step 1，初值 `100 - glass_opacity`）。**界面显示的是透明度**：0% = 完全不透明（最深），100% = 全透明（只保留 Acrylic 背景）；拖动实时发 `SettingsCommand::SetGlassOpacity(100 - 透明度)`。持久化仍是 `window.glass_opacity`（0=全透明，100=最深；models 解析 clamp 从 20..100 改为 **0..100**）；UI 的 tint 系数改为成比例：根顶 `.462t`、根底 `.338t`、标题栏 `.677t`、侧栏 `.554t`、面板 `.615t`（t = opacity/100；65 时等同原先的 .30/.22/.44/.36/.40；toast/dialog 透明度固定）。
+- 验证（debug + 复制的真实 profile）：点齿轮出现独立窗口“设置 — 桌匣 DeskNest”，802×941 物理（520×620 逻辑 @150%），居中 1519,574；显示“玻璃透明度 35%”（glass_opacity 65）。拖动滑块 35%→70%：data.json `glass_opacity` 65→30，dock 的蓝/粉模糊变明显；拖到最左/最右：`glass_opacity` 100 / 0 均正确并落盘。点“完成”窗口关闭（进程仍在，MainWindowTitle 回到桌匣），再次点齿轮重新打开且滑块保持 70%；点“始终置顶”后 data.json `topmost` false→true，弹窗标签更新为已开启；发 tray toggle 后主窗口隐藏且设置弹窗从窗口枚举中消失（`hide_dock` 联动关闭生效）。`fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- 已重新打包并启动 release（PID 34372）：`desknest.exe` SHA-256 `47306188507B4801BBE0EAFC92628F91D6A523A33E41B4CC16958374AE5C45C2`；zip SHA-256 `50AE7EB5E01EF3CFBDAFD3F924DEA687890CFA7EB04CE0EA3052059A321C61E2`；真实 profile 保存 h=191 / glass_opacity=65 / topmost=false。
 
 ## 2026-12-20 · 设置入口（标题栏齿轮）+ 设置面板 + 可调玻璃不透明度
 

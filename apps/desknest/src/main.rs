@@ -184,6 +184,7 @@ fn main() {
                                 }),
                                 transparency_enabled: platform::transparency_effects_enabled,
                                 open_transparency_settings: platform::open_transparency_settings,
+                                setup_secondary_window: setup_settings_window,
                                 update_tray: platform::update_tray_state,
                                 remove_tray: platform::remove_tray,
                                 set_autostart: Box::new(move |enabled| {
@@ -202,6 +203,15 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// Shared frameless + Acrylic setup for the settings popup. It runs inside
+/// `gpui_kit::open_window` before `SettingsView` is built.
+fn setup_settings_window(window: &mut Window) {
+    if let Some(hwnd) = platform::hwnd_of(window) {
+        platform::install_frameless_resize(hwnd);
+        platform::set_acrylic_backdrop(hwnd);
+    }
 }
 
 /// Folder that holds the dock logo `icon.png`: the repository `assets/` while
