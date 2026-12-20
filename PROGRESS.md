@@ -3,6 +3,14 @@
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
 > `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
 
+## 2026-12-20 · 修复标题栏双 X + 设置弹窗打开时阻止自动隐藏
+
+- **双 X**：把窗口设成 `WS_EX_TOOLWINDOW` 后，标题栏出现第二个“红色底 + 小 x”按钮，盖在我们自己的关闭按钮上。根因是 GPUI 的 Normal 窗口带 `WS_SYSMENU`，切到 tool window 后 Windows 会自己绘制经典关闭按钮。修复 `crates/platform-win/src/shell.rs::hide_from_taskbar`：同时清掉 `GWL_STYLE` 的 `WS_SYSMENU`（`style & !WS_SYSMENU.0`），和 exstyle 一起改后 `SetWindowPos(SWP_FRAMECHANGED)`。验证主窗口 `GWL_STYLE=0x14C70000`（`sysmenu=False`）、`exstyle=0x200180`（`tool=True`）；截图 `titlebar-fixed` 标题栏只剩我们自绘的 pin / 最小化 / 折叠 / 设置 / 单个 ×，红色系统 X 消失。
+- **不会自动隐藏**：两个原因叠加。① 上次恢复真实数据时保留了当时为排障关掉的 `auto_hide_enabled=false`，用户随后在 12:06 自己把关掉/打开的开关重新打开（当前真实数据 `auto_hide_enabled=true`、x183 y0 width2033 height160）。② `auto_hide_tick` 里还留着 `|| self.settings_shared.borrow().open` 的旧守卫——那是设置还在主窗口内嵌模态时的逻辑；现在设置是独立窗口，打开设置时不该再暂停主窗口的自动隐藏。已去掉该子句，只在主窗口内有 `self.dialog` 模态时暂停。
+- 验证：debug 测试 profile（auto_hide=true、窗口贴顶 y=0）启动后 `264,0,3072x365`，指针移到 (1900,1000) 后主窗口 auto-hide 成 `264,-246,...` / `264,-360,...`；齿轮打开的独立设置窗口可同时显示/保留。当前真实 profile 的 auto_hide 为 true。
+- `fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- 最终重新打包并启动 release（PID 38484）：exe SHA-256 `6F3A3CB991FE4FCF9E657F2F6A46D1CBC2771CA0A5706E5254D3BD9455AA5B78`；zip 10,692,931 字节，SHA-256 `A7DF8977EF974D5BFEAFFDC8908CF45511EB743517A837DAFA94E8DA989A2898`。v0.2.0 Release 附件与 tag 将同步更新到这次构建（见 GitHub release）。
+
 ## 2026-12-20 · 按 Windows 资源管理器习惯的键盘快捷键
 
 - 需求：“盒子里的所有快捷操作要跟随系统，比如 F2 是重命名”。在根视图加 `.on_key_down` → `DeskNestView::handle_key_down`（`KeyDownEvent.keystroke.key` 小写匹配、跳过 `is_held` 重复、Alt 组合不拦截）。在 tile 的 `on_tile_primary_down` 里 `window.focus(&self.focus_handle, cx)`，并在 `confirm_dialog` 结束、取消按钮（通用 dialog-cancel、CloseChoice “取消”）与 Esc 后恢复根焦点；重新打开后快捷键连续可用。

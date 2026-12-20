@@ -855,9 +855,10 @@ impl DeskNestView {
             }
             return false;
         }
-        // Never slide the window away while a modal (settings, rename, …) is
-        // open: moving the pointer to read it must not hide what is being read.
-        if self.dialog.is_some() || self.settings_shared.borrow().open {
+        // Never slide the window away while an in-window modal (rename, …) is
+        // open. The settings popup is a separate window now, so it does not
+        // need to keep the dock from auto-hiding.
+        if self.dialog.is_some() {
             self.auto_hide_next_check = now + Duration::from_millis(400);
             return false;
         }

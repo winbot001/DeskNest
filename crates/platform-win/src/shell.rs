@@ -30,11 +30,11 @@ use windows::Win32::UI::Shell::{
     SHFileOperationW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_BROADCAST, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, HWND_BROADCAST,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
@@ -478,13 +478,18 @@ pub fn open_transparency_settings() {
 
 /// Keeps the dock (and its settings popup) exclusively in the notification
 /// area: remove the taskbar / Alt+Tab button by switching the window to a
-/// tool window. The tray icon remains the only taskbar-side entry point.
+/// tool window. WS_SYSMENU is also cleared, otherwise Windows paints its own
+/// classic close button (the red hover square) over our custom title bar.
+/// The tray icon remains the only taskbar-side entry point.
 pub fn hide_from_taskbar(hwnd: HWND) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
-        if next != style {
+        let base_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let next_base_style = base_style & !(WS_SYSMENU.0 as isize);
+        if next != style || next_base_style != base_style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, next_base_style);
             let _ = SetWindowPos(
                 hwnd,
                 None,
