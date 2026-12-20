@@ -3,6 +3,13 @@
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
 > `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
 
+## 2026-12-20 · 发布 v0.2.0 公共 Release（免编译下载）
+
+- 仓库 `winbot001/DeskNest` 为 public；main 已推到 `86fc8f0`（docs: link the v0.2.0 portable release），代码修复在 `51eefec`。
+- 新建公开 Release **v0.2.0**（tag `v0.2.0` @ `51eefec`，非 draft / prerelease）：https://github.com/winbot001/DeskNest/releases/tag/v0.2.0 ，标题“DeskNest v0.2.0（GPUI / 磨砂玻璃便携版）”。
+- 附件 `DeskNest-v0.2.0-win-portable.zip`（10,682,771 字节）已上传，GitHub digest `sha256:9a9bde60830b3446a640bf204fc8de5ada6c798bfbdfa25d95019092db803c16` 与本地 zip 相同；API `releases/latest` 返回 v0.2.0；通过本地代理匿名 HEAD 下载最终 200、Content-Length 10,682,771。旧的 Python 版 v1.0.0 Release 继续保留。
+- README 顶部已加“下载最新版（免编译）”链接指向 v0.2.0，并补了一句当前 main @ 51eefec 包含的修复列表。
+
 ## 2026-12-20 · 拖入后桌面源文件没跟着过去（跨盘回退成复制）+ Gemini 数据修复
 
 - 用户反馈“桌面的图标没有跟着过去”。检查真实数据：Gemini 项 `source_retained=true`，桌面 `Gemini.lnk` 仍在，dock 里带复制 `C` 标记。
