@@ -3,6 +3,15 @@
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
 > `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
 
+## 2026-12-20 · 不显示任务栏按钮，只保留托盘图标
+
+- 用户要求：打开 DeskNest 时任务栏不要有图标，默认只有托盘图标。
+- 实现：`crates/platform-win/src/shell.rs` 新增 `hide_from_taskbar(hwnd)`：把 `GWL_EXSTYLE` 设为 `(style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW`，并 `SetWindowPos(... SWP_FRAMECHANGED | NOMOVE | NOSIZE | NOZORDER | NOACTIVATE)`；从 `crates/platform-win/src/lib.rs` re-export。`apps/desknest/src/main.rs` 在主窗口创建后（`install_tray` 后）调用；`setup_settings_window` 也对设置弹窗调用，所以主窗口、设置弹窗都不上任务栏 / 不占 Alt+Tab，只剩托盘图标。
+- 验证（debug，测试 profile）：主窗口 exstyle `0x200180`（`WS_EX_TOOLWINDOW=true`, `WS_EX_APPWINDOW=false`）；任务栏截图 `E:\AI_work\.tmp\desknest-taskbar\taskbar.png` 中已没有 DeskNest 按钮；托盘 toggle 一次 `vis=False`、再 toggle `vis=True`，exstyle 保持 `0x200180`；齿轮打开设置弹窗，枚举到窗口 exstyle 也 `0x200180`（tool=true/app=false），`WM_CLOSE` 后关闭。
+- 验证（真实 release）：PID 12628，窗口 `vis=True rect=504,18,2868x367 ex=0x200180 tool=True app=False`；任务栏截图 `docs/taskbar-tray-only.png` 中仅托盘处有 DeskNest 彩色方块图标（时钟左边、`^` 右侧），任务栏应用区没有 DeskNest 按钮。主窗口标题栏 × / Alt+F4 / 托盘菜单照旧；Alt+Tab 不再出现桌匣（符合“只留托盘”）。
+- `fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- 已重新打包并启动 release（PID 12628）：exe SHA-256 `4323D6C083ADA942F3511962B4A8E2478A6DA127DF1A560A0E32E6A40AE4E1A5`；zip SHA-256 `AF59A322600ADCD20EFF2C74102B24D05715D7461AE594008D83C78EDE797784`。v0.2.0 Release 附件再次替换为这个最新 zip（10,683,017 字节 / digest `sha256:af59a322600adcd20eff2c74102b24d05715d7461ae594008d83c78ede797784`），tag v0.2.0 不动（README 不再写具体 main hash，仍指最新构建）。
+
 ## 2026-12-20 · 修复“盒子没了 / 任务栏关闭直接进托盘”（隐藏后关闭确认不可见 + 隐藏几何被保存）
 
 - 用户反馈：托盘有图标但桌面盒子不见；点击任务栏关闭时像是直接进了托盘、没有确认。现场检查：进程 21612 的主窗口 `visible=False`，rect `255,-246,3045x251`，`data.json.window` 为 `x=177 y=-164 w=2015 h=160 auto_hide=false`；备份 `data.json.bak`（11:26:47）同一隐藏几何但 `auto_hide=true`。`y=-164` 是 `hide_target` 对 160 高窗口的自动隐藏目标，且与 `.tmp/data-before-gemini-migration.json`（11:19:52 的好快照 x343 y12 1897x237）相比 x/w/h 也被改过。结论：**自动隐藏/隐藏过程中的隐藏几何被写进了保存状态**，之后关闭窗口或从托盘显示时又按这个屏幕外位置走，用户既看不到盒子也看不到确认框。

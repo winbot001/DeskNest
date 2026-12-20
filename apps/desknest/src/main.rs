@@ -100,6 +100,7 @@ fn main() {
                     if let Some(hwnd) = hwnd {
                         platform::install_frameless_resize(hwnd);
                         platform::install_tray(hwnd);
+                        platform::hide_from_taskbar(hwnd);
                         platform::set_acrylic_backdrop(hwnd);
                         // GPUI's placement leaves a frameless window a few
                         // pixels higher than requested; put the client area
@@ -210,6 +211,7 @@ fn main() {
 fn setup_settings_window(window: &mut Window) {
     if let Some(hwnd) = platform::hwnd_of(window) {
         platform::install_frameless_resize(hwnd);
+        platform::hide_from_taskbar(hwnd);
         platform::set_acrylic_backdrop(hwnd);
     }
 }

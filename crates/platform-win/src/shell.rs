@@ -30,10 +30,11 @@ use windows::Win32::UI::Shell::{
     SHFileOperationW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetCursorPos, HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindow,
+    BringWindowToTop, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_BROADCAST, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW, RegisterWindowMessageW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -473,4 +474,26 @@ pub fn open_transparency_settings() {
         .args(["/C", "start", "", "ms-settings:colors"])
         .creation_flags(0x0800_0000)
         .spawn();
+}
+
+/// Keeps the dock (and its settings popup) exclusively in the notification
+/// area: remove the taskbar / Alt+Tab button by switching the window to a
+/// tool window. The tray icon remains the only taskbar-side entry point.
+pub fn hide_from_taskbar(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+        if next != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
 }
