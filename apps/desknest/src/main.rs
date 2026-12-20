@@ -83,6 +83,11 @@ fn main() {
                         px(WINDOW_MIN_HEIGHT as f32),
                     )),
                     app_id: Some(APP_ID.into()),
+                    // Non-opaque GPUI surface so the clear pass keeps alpha and
+                    // DWM can draw a backdrop. `set_acrylic_backdrop` below
+                    // switches the backdrop to the dark Acrylic variant; the
+                    // view paints only translucent tint layers on top.
+                    window_background: WindowBackgroundAppearance::MicaBackdrop,
                     is_resizable: true,
                     is_minimizable: true,
                     is_movable: true,
@@ -94,6 +99,7 @@ fn main() {
                     if let Some(hwnd) = hwnd {
                         platform::install_frameless_resize(hwnd);
                         platform::install_tray(hwnd);
+                        platform::set_acrylic_backdrop(hwnd);
                         // GPUI's placement leaves a frameless window a few
                         // pixels higher than requested; put the client area
                         // exactly on the fitted origin so save → restore is

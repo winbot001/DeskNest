@@ -64,6 +64,17 @@ const LONG_BREAK_ACCENT: u32 = 0xBF5AF2;
 
 const POMODORO_PANEL_WIDTH: f32 = 300.0;
 
+// Frosted-glass tints. The DWM Acrylic backdrop sits behind the window; these
+// translucent layers only add the dark, cool tint and the glassy section
+// separation on top of it.
+const GLASS_ROOT_TOP: f32 = 0.30;
+const GLASS_ROOT_BOTTOM: f32 = 0.22;
+const GLASS_TITLEBAR: f32 = 0.44;
+const GLASS_SIDEBAR: f32 = 0.36;
+const GLASS_PANEL: f32 = 0.40;
+const GLASS_TOAST: f32 = 0.84;
+const GLASS_DIALOG: f32 = 0.90;
+
 /// UI wake-up interval: drives the clock, the Pomodoro countdown and the
 /// window-state persistence debounce.
 const TICK: Duration = Duration::from_millis(200);
@@ -316,6 +327,11 @@ impl DeskNestView {
         Theme::change(ThemeMode::Dark, Some(&mut *window), cx);
         Theme::update(cx, |theme| {
             theme.font_family = "Microsoft YaHei UI".into();
+            // The gpui-component Root paints `tokens.background` across the
+            // window surface. Keep that surface transparent so the DWM
+            // Acrylic backdrop is visible through our translucent layers.
+            theme.tokens.background = transparent().into();
+            theme.colors.background = transparent();
         });
         apply_accent(accent_for(Phase::Focus), cx);
 
@@ -1972,7 +1988,7 @@ impl DeskNestView {
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .bg(hex(TITLEBAR_BG))
+            .bg(hex(TITLEBAR_BG).opacity(GLASS_TITLEBAR))
             .border_b_1()
             .border_color(white_alpha(0.11))
             .child(
@@ -2205,7 +2221,7 @@ impl DeskNestView {
             .h_full()
             .w(px(self.sidebar_width as f32))
             .flex_shrink_0()
-            .bg(hex(SIDEBAR_BG))
+            .bg(hex(SIDEBAR_BG).opacity(GLASS_SIDEBAR))
             .border_r_1()
             .border_color(white_alpha(0.065))
             .overflow_hidden()
@@ -2775,7 +2791,7 @@ impl DeskNestView {
             .gap(px(8.))
             .px(px(12.))
             .py(px(10.))
-            .bg(hex(PANEL_BG))
+            .bg(hex(PANEL_BG).opacity(GLASS_PANEL))
             .border_l_1()
             .border_color(white_alpha(0.065))
             .overflow_hidden()
@@ -2801,7 +2817,7 @@ impl DeskNestView {
                         .px(px(14.))
                         .py(px(6.))
                         .rounded_full()
-                        .bg(hex(TOAST_BG))
+                        .bg(hex(TOAST_BG).opacity(GLASS_TOAST))
                         .border_1()
                         .border_color(white_alpha(0.11))
                         .text_size(px(12.))
@@ -2990,7 +3006,7 @@ impl DeskNestView {
                         .rounded(px(14.))
                         .border_1()
                         .border_color(white_alpha(0.12))
-                        .bg(hex(0x25262B))
+                        .bg(hex(0x25262B).opacity(GLASS_DIALOG))
                         .pt(px(16.))
                         .pb(px(14.))
                         .pl(px(18.))
@@ -3102,8 +3118,8 @@ impl Render for DeskNestView {
             }))
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(hex(WINDOW_BG_TOP), 0.),
-                linear_color_stop(hex(WINDOW_BG_BOTTOM), 1.),
+                linear_color_stop(hex(WINDOW_BG_TOP).opacity(GLASS_ROOT_TOP), 0.),
+                linear_color_stop(hex(WINDOW_BG_BOTTOM).opacity(GLASS_ROOT_BOTTOM), 1.),
             ))
             .text_color(hex(TEXT_PRIMARY))
             .font_family("Microsoft YaHei UI")

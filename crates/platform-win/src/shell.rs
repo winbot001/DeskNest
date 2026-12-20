@@ -12,6 +12,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE,
     HWND, LPARAM, POINT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
@@ -419,6 +422,28 @@ pub fn raise_window(hwnd: HWND) {
             0,
             0,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+/// Switches the window to the Windows 11 transient (Acrylic) system backdrop
+/// and asks DWM for the dark variant. Used by the frosted-glass theme; GPUI's
+/// own `Blurred` appearance uses the older, much darker accent policy.
+pub fn set_acrylic_backdrop(hwnd: HWND) {
+    let dark: u32 = 1;
+    let acrylic: u32 = 3; // DWMSBT_TRANSIENTWINDOW
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &acrylic as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
         );
     }
 }

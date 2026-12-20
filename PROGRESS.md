@@ -1,7 +1,22 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、以及最新的第三批 UI 接线（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）以及磨砂玻璃主题（见下）。
+
+## 2026-12-20 · 磨砂玻璃（Acrylic）主题
+
+- 目标：把当前不透明深色界面改成半透明磨砂玻璃。新增 `GLASS_*` 透明度常量：根渐变叠层 0.30→0.22，标题栏 0.44，侧栏 0.36，番茄钟面板 0.40，toast 0.84，对话框 0.90；白描边 / accent 保持。
+- 关键坑：只改 view 的 `.bg` 无效。`gpui_component::init` 注册的 `WindowStateHost` RootPlugin 会给整窗 surface 刷 `cx.theme().tokens.background`（不透明）。在 `DeskNestView::new` 的 `Theme::update` 里把 `theme.tokens.background` 与 `theme.colors.background` 都设为 transparent 后，层级半透明才真正生效。
+- 窗口背景：`WindowOptions.window_background = WindowBackgroundAppearance::MicaBackdrop`（非 Opaque 才会让 renderer 用 alpha=0 清屏）。窗口创建后调 `platform::set_acrylic_backdrop(hwnd)`：`DwmSetWindowAttribute` 设 `DWMWA_USE_IMMERSIVE_DARK_MODE=1` + `DWMWA_SYSTEMBACKDROP_TYPE=3`（`DWMSBT_TRANSIENTWINDOW`，即 Win11 Acrylic）。
+- 选型实测（本机 Win11 build 26300，测试 profile + 亮色渐变背景，截图对比）：
+  - 旧 `WindowBackgroundAppearance::Blurred`（SetWindowCompositionAttribute accent state 4）→ 近黑色，几乎看不到背景；
+  - `Transparent` → 亮色完全透出、无模糊（验证了 alpha 链已通，也可作无 Acrylic 时的退化外观）；
+  - `MicaBackdrop` → 跟随系统浅色，亮灰且白字对比差；
+  - 自定义 `DWMSBT_TRANSIENTWINDOW` + dark → 深灰磨砂玻璃，文字对比够；作为最终方案。
+- 平台层：workspace `windows` features 新增 `Win32_Graphics_Dwm`；`crates/platform-win/src/shell.rs` 新增 `set_acrylic_backdrop(hwnd)` 并 re-export；`apps/desknest/src/main.rs` 初始化窗口时调用。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 60 项全过。实机截图：`docs/theme-glass-acrylic.png`。
+- 已重新打包并启动 release（PID 1884）：`dist\DeskNest\DeskNest.exe` 30,344,192 bytes，SHA-256 `9A3DF580…131D1F`；`dist\DeskNest-v0.2.0-win-portable.zip` 10,554,970 bytes，SHA-256 `014127A1…B4158E`；HKCU Run\DeskNest 已恢复指向 dist exe。
+- 边界：DWM system backdrop 只有 Windows 11 22H2+ 支持；旧系统上属性调用无效，外观为半透明暗色叠层但无模糊。未加主题切换开关，磨砂玻璃直接作为当前默认。
 
 ## 2026-12-20 · GPUI 功能补齐第三批：托盘 / 自动隐藏 / 文件拖放 / 右键菜单 / 多选 / 单实例
 
