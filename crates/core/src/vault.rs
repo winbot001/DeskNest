@@ -546,7 +546,19 @@ impl<'a> Vault<'a> {
                         remove_path(&destination);
                     }
                     match copy_path(&source, &destination, true) {
-                        Ok(()) if destination.exists() => true,
+                        Ok(()) if destination.exists() => {
+                            // `fs::rename` cannot cross volumes (the desktop is
+                            // usually on C:, the vault on E:). Finish a real
+                            // move like `shutil.move`: copy, verify, delete the
+                            // source. If the delete is refused, keep the
+                            // verified copy and report it as retained.
+                            let removed = if source.is_dir() {
+                                fs::remove_dir_all(&source)
+                            } else {
+                                fs::remove_file(&source)
+                            };
+                            removed.is_err() || source.exists()
+                        }
                         Ok(()) => {
                             cleanup_failed_import(&item_dir, &destination, &source, false);
                             return Err(VaultError::msg("文件复制未完成"));

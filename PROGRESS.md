@@ -1,7 +1,18 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复，以及拖入图标/落点修复（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
+
+## 2026-12-20 · 拖入后桌面源文件没跟着过去（跨盘回退成复制）+ Gemini 数据修复
+
+- 用户反馈“桌面的图标没有跟着过去”。检查真实数据：Gemini 项 `source_retained=true`，桌面 `Gemini.lnk` 仍在，dock 里带复制 `C` 标记。
+- **根因**：README 与 Python 版（`shutil.move`）都是“拖入真实移动源文件”；Rust `import_one` 在 `copy_only=false` 分支只用 `fs::rename`。桌面在 C:、vault 在 E: 时 rename 跨卷失败，原代码回退为 **只复制并保留源**，并把 `used_copy=true`（于是出现 C）。修复（`crates/core/src/vault.rs`）：rename 失败后先 `copy_path(..., true)` 并确认目标存在，再把源删除（目录 `remove_dir_all` / 文件 `remove_file`）作为真正 move；只有删除失败（权限等）才保留源并把 `used_copy=true` 作为安全的复制回退。`copy_only=true` 的显式复制路径不变。
+- **验证**：
+  - core example `move_probe`：`C:\Users\...\Temp\desknest-crossvol-test.txt` → `E:\AI_work\.tmp\move-probe-data`：`imported=1 failed=0 retained=false dest_exists=true dest_len=28 source_exists=false`。
+  - debug 应用 + C: 的快捷方式副本 `C:\Users\...\Temp\GeminiCross.lnk`（真实 OLE 拖入）：`result=Copy`，新项 `GeminiCross` `source_retained=False`，图标文件 30,050 字节，源文件拖入后不存在。
+- **已处理用户数据里的 Gemini**：确认桌面 `Gemini.lnk` 与 vault 内副本 SHA-256 一致；把桌面快捷方式送入回收站（可恢复）；把该 item 的 `source_retained` 改回 `false`；清掉一次失败重试留下的无引用 placeholder `icons\3f230a…-v4.png`。重启 release 后截图 `docs/drop-shortcut-fixed.png` 显示 Gemini 星形图标、无 `C` 角标、桌面快捷方式已不在（仍是 22 个 AI 图标）。
+- `fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- 已重新打包并启动 release（PID 21612）：`desknest.exe` SHA-256 `6C885FC90B3DA65E9C91C04CB50E03E552C5B4B0E4A84C4E83A7D803794D71F8`；zip SHA-256 `9A9BDE60830B3446A640BF204FC8DE5ADA6C798BFBDFA25D95019092DB803C16`。
 
 ## 2026-12-20 · 拖入快捷方式后图标空白 + 拖到已有图标上无效
 
