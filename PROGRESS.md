@@ -1,7 +1,16 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆，以及拖入文件修复（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复，以及拖入图标/落点修复（见下）。
+
+## 2026-12-20 · 拖入快捷方式后图标空白 + 拖到已有图标上无效
+
+- 用户反馈：把桌面的 `Gemini.lnk` 拖进来后，新图标是空白灰块（带蓝色 `C`）。检查真实数据：`Gemini` 项已经正确导入（kind=shortcut、vault 内 lnk 存在、target 存在、source_retained=true），但 `icons\deced…-v4.png` 只有 915 字节（灰块 placeholder）。`C` 是原有的 `retained_badge`（源文件被保留 / copy），不是坏图标标记。
+- **根因 1（空白图标）**：GPUI 的 `on_drop` 是在 OLE `IDropTarget::Drop` 的同一调用栈里同步触发的；`import_external_paths` 当场调用 `extract_icon_png` 时，shell 图标提取在拖放进行中失败 → `ensure_icon` 回退写 placeholder。同样的 `Gemini.lnk` 在单独的 icon_probe 里 `extract_icon_png` 返回 true（256×256、约 30 KB）。修复：所有外部 `on_drop` 只调 `queue_external_drop` 把路径放进 `pending_external_drops`；`on_frame` 下一 tick 再 `std::mem::take` 并调用 `import_external_paths`，这样图标提取在 OLE Drop 返回之后执行。实测修复后拖入快捷方式成功得到 256×256 星形图标（30,029 / 30,050 字节）。
+- **根因 2（落在已有图标上无效）**：上一轮只把 `on_drop` 挂到 `dock-region`（以及侧栏），但如果落点正对某个已有图标 tile，tile 自身的 hover hitbox 在网格之上，`dock-region` 的 drop 监听收不到（测试：落点 1000,150 在「千问」图标上 → `result=None`、无新项；落点 1000,300 空白区 → `result=Copy`、成功）。修复：给每个 tile 的 `div#tile-…` 也挂 `on_drop` → `queue_external_drop`；空白区仍由 `dock-region` 兜底。再测同一落点（1000,150）→ `result=Copy`，新项 `GeminiProbe3` 进入当前分类且图标 30,050 字节。
+- **修复用户数据里已导入的 Gemini**：用同一 vault 中的 Gemini.lnk 生成的有效 256×256 星形图标覆盖 `DeskNestData\icons\deced7f2f3dd45e597206456c418c089-v4.png`（915 → 30,029 字节）；重启 release 后即可看到正确图标（保留蓝色 C 是复制语义）。
+- 测试 profile 截图 `main-fixed.png`：`GeminiProbe`（落在空白区）与 `GeminiProbe3`（落在已有图标上）都显示彩色星形图标；原来的 `Gemini` 当时仍是修复前 placeholder。`fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- 已重新打包并启动 release（PID 33700）：`desknest.exe` SHA-256 `BFD2DC8C1F18A568F92BB8B6F7939DF8F1ADBD481817B8182CD75F2ACF14CB8D`；zip SHA-256 `35F7D7CC2448F193314963FE00CEC6F1E0528D3A10089F6CC9393371C7A75EAD`。真实数据重启后截图确认 `Gemini` 已显示彩色星形图标（`docs/drop-shortcut-fixed.png`，带复制 C 标记）。
 
 ## 2026-12-20 · 修复“图标拖不进去”（外部文件拖入无效）
 

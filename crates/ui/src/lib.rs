@@ -319,6 +319,10 @@ pub struct DeskNestView {
     category_scroll: ScrollHandle,
     /// Shared state between the dock and its separate settings popup window.
     settings_shared: SettingsHandle,
+    /// Paths received from an external OLE drop, imported on the next frame.
+    /// Shell icon extraction must run after the IDropTarget callback has
+    /// returned: doing it inside Drop leaves shortcuts with placeholder icons.
+    pending_external_drops: Vec<PathBuf>,
     /// Grid scroll offset as of the last painted frame; a Ctrl+wheel event is
     /// not allowed to move the view (it zooms the icons instead).
     saved_grid_offset: Point<Pixels>,
@@ -400,6 +404,7 @@ impl DeskNestView {
             grid_scroll: ScrollHandle::new(),
             category_scroll: ScrollHandle::new(),
             settings_shared: Rc::new(RefCell::new(SettingsBridge::default())),
+            pending_external_drops: Vec::new(),
             saved_grid_offset: point(px(0.), px(0.)),
             hover_cursor: None,
             animating: false,
@@ -438,6 +443,11 @@ impl DeskNestView {
         let mut dirty = false;
 
         if self.pump_settings_commands(window, cx) {
+            dirty = true;
+        }
+        if !self.pending_external_drops.is_empty() {
+            let paths = std::mem::take(&mut self.pending_external_drops);
+            self.import_external_paths(paths, cx);
             dirty = true;
         }
 
@@ -1204,6 +1214,11 @@ impl DeskNestView {
     }
 
     /// Imports files/folders dropped onto the dock into the current category.
+    fn queue_external_drop(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.pending_external_drops.extend(paths);
+        cx.notify();
+    }
+
     fn import_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let existing: Vec<PathBuf> = paths.into_iter().filter(|path| path.exists()).collect();
         if existing.is_empty() {
@@ -2370,7 +2385,7 @@ impl DeskNestView {
                     .id(SharedString::from(format!("cat-{id}")))
                     .occlude()
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                        this.import_external_paths(paths.paths().to_vec(), cx);
+                        this.queue_external_drop(paths.paths().to_vec(), cx);
                     }))
                     .cursor_pointer()
                     .h(px(38.))
@@ -2432,7 +2447,7 @@ impl DeskNestView {
                 .id("cat-add")
                 .occlude()
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                    this.import_external_paths(paths.paths().to_vec(), cx);
+                    this.queue_external_drop(paths.paths().to_vec(), cx);
                 }))
                 .cursor_pointer()
                 .h(px(38.))
@@ -2634,6 +2649,13 @@ impl DeskNestView {
                 div()
                     .id(SharedString::from(format!("tile-{}", item.id)))
                     .cursor_pointer()
+                    // Hover magnification/selection children make this tile
+                    // its own hover layer; keep the external-drop target here
+                    // as well as on the grid so a file can be dropped on an
+                    // existing icon.
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                        this.queue_external_drop(paths.paths().to_vec(), cx);
+                    }))
                     .absolute()
                     .left(px(x))
                     .top(px(y))
@@ -2720,7 +2742,7 @@ impl DeskNestView {
             // drop listener on the root alone would never be hovered here.
             // Keep the external-file drop target on this blocking hitbox too.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.import_external_paths(paths.paths().to_vec(), cx);
+                this.queue_external_drop(paths.paths().to_vec(), cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.on_grid_mouse_move(event, window, cx);
@@ -3419,7 +3441,7 @@ impl Render for DeskNestView {
                 this.on_menu_command(action.clone(), window, cx);
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.import_external_paths(paths.paths().to_vec(), cx);
+                this.queue_external_drop(paths.paths().to_vec(), cx);
             }))
             .bg(linear_gradient(
                 180.,
