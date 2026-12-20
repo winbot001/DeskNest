@@ -5,19 +5,30 @@
 //! alarm, launching, topmost, frame subclassing) is injected through
 //! [`Services`] by the composition root in `apps/desknest`.
 
+mod autohide;
+mod menu;
+mod selection;
+
+use autohide::{ScreenRect, cursor_reveals, hide_target, nearest_edge};
 use desknest_core::clock::LocalTime;
-use desknest_core::models::{DockItem, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WindowState};
+use desknest_core::commands::{DragOutcome, TrayCommand, TrayState};
+use desknest_core::models::{
+    DockItem, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WindowState, is_virtual_category,
+};
 use desknest_core::pomodoro::{FOCUS_PER_CYCLE, Phase, Pomodoro, format_mm_ss};
 use desknest_core::store::Store;
-use desknest_core::theme::{ACCENT, category_display_color};
+use desknest_core::theme::{ACCENT, CATEGORY_COLORS, category_display_color, format_hex_color};
 use desknest_core::tiles::{
     HOVER_PROXIMITY, MAX_HOVER_SCALE, Spring, effective_icon_size, grid_columns,
     grid_content_height, hover_target, resting_icon_center, tile_metrics, tile_origin,
     zoom_icon_size,
 };
+use desknest_core::vault::{SortMode, Vault, VaultEnv};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
@@ -26,6 +37,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use menu::MenuCommand;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -60,6 +73,10 @@ const MAX_FRAME: Duration = Duration::from_millis(2_000);
 /// The window state is written once the geometry has been stable this long.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(420);
 const TOAST_DURATION: Duration = Duration::from_millis(1800);
+/// How often the cursor / window rect are sampled for edge auto-hide.
+const AUTO_HIDE_CHECK: Duration = Duration::from_millis(500);
+/// Pointer travel (logical px) before a press becomes an OLE drag-out.
+const DRAG_THRESHOLD: f32 = 10.0;
 
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
@@ -120,6 +137,12 @@ fn apply_accent(accent: Hsla, cx: &mut Context<DeskNestView>) {
 // Injected platform services
 // ---------------------------------------------------------------------------
 
+type IconWriter = dyn Fn(&Path, &Path) -> bool;
+type WindowRectReader = dyn Fn() -> Option<(i32, i32, i32, i32)>;
+type WindowRectSetter = dyn Fn(i32, i32, i32, i32, Option<bool>);
+type WorkAreaAt = fn(i32, i32) -> Option<(i32, i32, i32, i32)>;
+type AutostartSetter = dyn Fn(bool) -> Result<(), String>;
+
 /// Platform effects supplied by `apps/desknest` (see `desknest-platform-win`).
 pub struct Services {
     /// Local wall-clock time.
@@ -136,6 +159,44 @@ pub struct Services {
     pub set_fold_height: Box<dyn Fn(Option<f32>)>,
     /// Folder holding `icon.png` (dock logo).
     pub icon_base: PathBuf,
+
+    // -- vault / drag-drop --------------------------------------------------
+    /// Platform hooks for the core vault (desktops, shortcuts, recycle bin).
+    pub vault_env: Box<dyn VaultEnv>,
+    /// Writes an icon cache / placeholder for `src` to `dest`.
+    pub ensure_icon: Box<IconWriter>,
+    /// Runs a native OLE file drag-out and reports the target's drop effect.
+    pub drag_files_out: fn(Vec<PathBuf>, bool) -> DragOutcome,
+    /// Reveals a vault file/folder in Explorer.
+    pub show_in_explorer: fn(&Path),
+
+    // -- tray / single instance / auto-hide ---------------------------------
+    /// Hides the dock to the tray.
+    pub hide_window: Box<dyn Fn()>,
+    /// Shows, raises and activates the dock window.
+    pub show_window: Box<dyn Fn()>,
+    /// Whether the window is visible and not minimized.
+    pub window_shown: Box<dyn Fn() -> bool>,
+    /// Outer window rectangle in physical screen pixels.
+    pub window_rect: Box<WindowRectReader>,
+    /// Moves/resizes the window in physical pixels.
+    pub set_window_rect: Box<WindowRectSetter>,
+    /// Work area `(left, top, right, bottom)` of the monitor containing a point.
+    pub work_area_at: WorkAreaAt,
+    /// Global cursor position in physical screen pixels.
+    pub cursor_position: fn() -> (i32, i32),
+    /// True while any mouse button is held.
+    pub mouse_buttons_down: fn() -> bool,
+    /// Pending tray menu / tray icon commands.
+    pub take_tray_commands: fn() -> Vec<TrayCommand>,
+    /// Whether another DeskNest instance asked this one to show.
+    pub take_show_request: fn() -> bool,
+    /// Mirrors window/toggle state to the native tray menu.
+    pub update_tray: fn(TrayState),
+    /// Removes the tray icon before quitting.
+    pub remove_tray: fn(),
+    /// Writes or removes the HKCU Run autostart value.
+    pub set_autostart: Box<AutostartSetter>,
 }
 
 /// First real category of the loaded profile (the view opens on it).
@@ -153,6 +214,41 @@ struct Toast {
     until: Instant,
 }
 
+/// What a text-prompt dialog will do when confirmed.
+enum PromptKind {
+    RenameItem { id: String },
+    RenameCategory { id: String },
+    AddCategory,
+}
+
+/// The one modal dialog currently open, if any.
+enum Dialog {
+    Prompt {
+        kind: PromptKind,
+        input: Entity<InputState>,
+        color_index: usize,
+        _subscription: Subscription,
+    },
+    ColorCategory {
+        category_id: String,
+        color_index: usize,
+    },
+    DeleteCategory {
+        category_id: String,
+        target_id: String,
+    },
+    DeleteItems {
+        ids: Vec<String>,
+    },
+}
+
+/// A left press that may become a drag-out or a click on release.
+struct PressState {
+    item_id: String,
+    position: Point<Pixels>,
+    suppress_click: bool,
+}
+
 // ---------------------------------------------------------------------------
 // View
 // ---------------------------------------------------------------------------
@@ -161,6 +257,10 @@ pub struct DeskNestView {
     store: Store,
     services: Services,
     current_category_id: String,
+    selected: HashSet<String>,
+    last_selected_id: String,
+    press: Option<PressState>,
+    drag_in_progress: bool,
     items: Vec<DockItem>,
     icon_paths: Vec<Option<PathBuf>>,
     springs: Vec<Spring>,
@@ -173,11 +273,21 @@ pub struct DeskNestView {
     last_frame: Instant,
 
     toast: Option<Toast>,
+    dialog: Option<Dialog>,
 
     icon_size_stored: i32,
     sidebar_width: i32,
     sidebar_collapsed: bool,
     topmost: bool,
+    auto_hide_enabled: bool,
+    auto_hide_hidden: bool,
+    auto_hide_force_topmost: bool,
+    auto_hide_edge: Option<autohide::Edge>,
+    auto_hide_restore: Option<ScreenRect>,
+    auto_hide_next_check: Instant,
+    autostart: bool,
+    last_tray_state: Option<TrayState>,
+    focus_handle: FocusHandle,
     folding: bool,
     expanded_height: f32,
 
@@ -198,7 +308,7 @@ pub struct DeskNestView {
 
 impl DeskNestView {
     pub fn new(
-        store: Store,
+        mut store: Store,
         services: Services,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -210,15 +320,25 @@ impl DeskNestView {
         apply_accent(accent_for(Phase::Focus), cx);
 
         let saved = store.runtime_window();
+        // Keep the state snapshot used by store.save() in step with the
+        // runtime-clamped window (the persisted parse keeps larger minimums).
+        store.state.window = saved.clone();
+        let auto_hide_enabled = saved.auto_hide_enabled;
+        let autostart = store.state.autostart;
         let current_category_id = default_category_id(&store);
         let items = store.state.items_for_category(&current_category_id);
         let icon_paths = items.iter().map(|item| store.icon_file(item)).collect();
         let springs = vec![Spring::default(); items.len()];
         let now = (services.clock)();
+        let focus_handle = cx.focus_handle();
         let view = Self {
             store,
             services,
             current_category_id,
+            selected: HashSet::new(),
+            last_selected_id: String::new(),
+            press: None,
+            drag_in_progress: false,
             items,
             icon_paths,
             springs,
@@ -228,10 +348,20 @@ impl DeskNestView {
             accent_phase: Phase::Focus,
             last_frame: Instant::now(),
             toast: None,
+            dialog: None,
             icon_size_stored: saved.icon_size,
             sidebar_width: saved.sidebar_width,
             sidebar_collapsed: saved.sidebar_collapsed,
             topmost: saved.topmost,
+            auto_hide_enabled,
+            auto_hide_hidden: false,
+            auto_hide_force_topmost: false,
+            auto_hide_edge: None,
+            auto_hide_restore: None,
+            auto_hide_next_check: Instant::now() + Duration::from_millis(600),
+            autostart,
+            last_tray_state: None,
+            focus_handle: focus_handle.clone(),
             folding: false,
             expanded_height: saved.height as f32,
             grid_scroll: ScrollHandle::new(),
@@ -257,6 +387,7 @@ impl DeskNestView {
             }
         })
         .detach();
+        window.focus(&focus_handle, cx);
 
         view
     }
@@ -270,6 +401,15 @@ impl DeskNestView {
             .min(MAX_FRAME);
         self.last_frame = frame_now;
         let mut dirty = false;
+
+        if (self.services.take_show_request)() {
+            self.show_dock(cx);
+            dirty = true;
+        }
+        for command in (self.services.take_tray_commands)() {
+            self.handle_tray_command(command, window, cx);
+            dirty = true;
+        }
 
         if self.pomodoro.tick(elapsed.as_millis() as u32).is_some() {
             (self.services.on_alarm)();
@@ -308,6 +448,10 @@ impl DeskNestView {
         if self.update_window_state(window, frame_now) {
             dirty = true;
         }
+        if self.auto_hide_tick(frame_now, cx) {
+            dirty = true;
+        }
+        self.sync_tray();
         if dirty {
             cx.notify();
         }
@@ -326,21 +470,10 @@ impl DeskNestView {
     /// Debounced persistence of position, size, zoom, sidebar and topmost.
     /// Returns `true` when a toast should be shown.
     fn update_window_state(&mut self, window: &mut Window, now: Instant) -> bool {
-        if self.folding {
+        if self.folding || self.auto_hide_hidden {
             return false;
         }
-        let bounds = window.bounds();
-        let candidate = WindowState {
-            x: Some(bounds.origin.x.as_f32().round() as i32),
-            y: Some(bounds.origin.y.as_f32().round() as i32),
-            width: (bounds.size.width.as_f32().round() as i32).max(WINDOW_MIN_WIDTH),
-            height: (bounds.size.height.as_f32().round() as i32).max(WINDOW_MIN_HEIGHT),
-            sidebar_width: self.sidebar_width,
-            icon_size: self.icon_size_stored,
-            sidebar_collapsed: self.sidebar_collapsed,
-            auto_hide_enabled: self.last_saved.auto_hide_enabled,
-            topmost: self.topmost,
-        };
+        let candidate = self.current_window_state(window);
         if candidate == self.last_saved {
             self.pending_window = None;
             self.dirty_since = None;
@@ -383,6 +516,278 @@ impl DeskNestView {
             text,
             until: Instant::now() + TOAST_DURATION,
         });
+    }
+
+    fn current_window_state(&self, window: &Window) -> WindowState {
+        let bounds = window.bounds();
+        WindowState {
+            x: Some(bounds.origin.x.as_f32().round() as i32),
+            y: Some(bounds.origin.y.as_f32().round() as i32),
+            width: (bounds.size.width.as_f32().round() as i32).max(WINDOW_MIN_WIDTH),
+            height: (bounds.size.height.as_f32().round() as i32).max(WINDOW_MIN_HEIGHT),
+            sidebar_width: self.sidebar_width,
+            icon_size: self.icon_size_stored,
+            sidebar_collapsed: self.sidebar_collapsed,
+            auto_hide_enabled: self.auto_hide_enabled,
+            topmost: self.topmost,
+        }
+    }
+
+    // -- tray / single instance / auto-hide --------------------------------
+
+    fn tray_state(&self) -> TrayState {
+        TrayState {
+            visible: (self.services.window_shown)(),
+            topmost: self.topmost,
+            autostart: self.autostart,
+            auto_hide: self.auto_hide_enabled,
+            favorites_limit: self.store.state.favorites_limit as i64,
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        let state = self.tray_state();
+        if self.last_tray_state != Some(state) {
+            (self.services.update_tray)(state);
+            self.last_tray_state = Some(state);
+        }
+    }
+
+    /// Persists the window flags (topmost / auto-hide / zoom / sidebar)
+    /// immediately, keeping the last saved geometry. Used by tray toggles so
+    /// they survive quitting before the geometry debounce fires.
+    fn persist_flags_now(&mut self) -> bool {
+        let mut state = self.last_saved.clone();
+        state.sidebar_width = self.sidebar_width;
+        state.icon_size = self.icon_size_stored;
+        state.sidebar_collapsed = self.sidebar_collapsed;
+        state.auto_hide_enabled = self.auto_hide_enabled;
+        state.topmost = self.topmost;
+        if state == self.last_saved {
+            return true;
+        }
+        match self.store.persist_window(&state) {
+            Ok(()) => {
+                self.last_saved = state;
+                true
+            }
+            Err(err) => {
+                eprintln!("DeskNest: failed to save window state: {err}");
+                false
+            }
+        }
+    }
+
+    fn show_dock(&mut self, cx: &mut Context<Self>) {
+        self.restore_auto_hide();
+        (self.services.show_window)();
+        self.auto_hide_next_check = Instant::now() + Duration::from_millis(600);
+        self.sync_tray();
+        cx.notify();
+    }
+
+    fn hide_dock(&mut self, cx: &mut Context<Self>) {
+        self.restore_auto_hide();
+        (self.services.hide_window)();
+        self.hover_cursor = None;
+        self.sync_tray();
+        cx.notify();
+    }
+
+    fn handle_tray_command(
+        &mut self,
+        command: TrayCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            TrayCommand::ToggleWindow => {
+                if (self.services.window_shown)() {
+                    self.hide_dock(cx);
+                } else {
+                    self.show_dock(cx);
+                }
+            }
+            TrayCommand::ShowWindow => self.show_dock(cx),
+            TrayCommand::ToggleTopmost => self.toggle_topmost(cx),
+            TrayCommand::ToggleAutostart => self.toggle_autostart(cx),
+            TrayCommand::ToggleAutoHide => {
+                self.set_auto_hide_enabled(!self.auto_hide_enabled, cx);
+            }
+            TrayCommand::SetFavoritesLimit(limit) => self.set_favorites_limit(limit, cx),
+            TrayCommand::OpenDataDir => {
+                let dir = self.store.data_dir().to_path_buf();
+                (self.services.show_in_explorer)(&dir);
+            }
+            TrayCommand::Quit => self.quit_app(window, cx),
+        }
+        self.sync_tray();
+        cx.notify();
+    }
+
+    fn set_favorites_limit(&mut self, limit: i64, cx: &mut Context<Self>) {
+        let clamped = limit.clamp(3, 60) as usize;
+        if self.store.state.favorites_limit == clamped {
+            return;
+        }
+        self.store.state.favorites_limit = clamped;
+        if let Err(err) = self.store.save() {
+            self.show_toast(format!("保存常用数量失败：{err}"));
+        } else if self.current_category_id == "favorites" {
+            self.rebuild_items(true);
+            self.show_toast(format!("常用显示前 {clamped} 个图标"));
+        }
+        cx.notify();
+    }
+
+    fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let next = !self.autostart;
+        match (self.services.set_autostart)(next) {
+            Ok(()) => {
+                self.autostart = next;
+                self.store.state.autostart = next;
+                if let Err(err) = self.store.save() {
+                    self.show_toast(format!("保存开机启动设置失败：{err}"));
+                } else {
+                    self.show_toast(if next {
+                        "已开启开机启动".to_owned()
+                    } else {
+                        "已关闭开机启动".to_owned()
+                    });
+                }
+            }
+            Err(err) => self.show_toast(format!("开机启动设置失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    fn set_auto_hide_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.auto_hide_enabled == enabled {
+            return;
+        }
+        self.auto_hide_enabled = enabled;
+        if enabled {
+            self.auto_hide_next_check = Instant::now() + Duration::from_millis(300);
+        } else {
+            self.restore_auto_hide();
+        }
+        if !self.persist_flags_now() {
+            self.show_toast("保存窗口状态失败".to_owned());
+        } else {
+            self.show_toast(if enabled {
+                "已开启靠近边缘自动隐藏".to_owned()
+            } else {
+                "已关闭靠近边缘自动隐藏".to_owned()
+            });
+        }
+        cx.notify();
+    }
+
+    fn restore_auto_hide_topmost(&mut self) {
+        if !self.auto_hide_force_topmost {
+            return;
+        }
+        self.auto_hide_force_topmost = false;
+        if !self.topmost {
+            (self.services.set_topmost)(false);
+        }
+    }
+
+    /// Puts a hidden / hidden-to-tray window back on its restored rectangle.
+    fn restore_auto_hide(&mut self) {
+        if let Some(rect) = self.auto_hide_restore.take() {
+            let (x, y, width, height) = rect.to_tuple();
+            (self.services.set_window_rect)(x, y, width, height, None);
+        }
+        self.auto_hide_hidden = false;
+        self.auto_hide_edge = None;
+        self.restore_auto_hide_topmost();
+        self.auto_hide_next_check = Instant::now() + Duration::from_millis(600);
+    }
+
+    /// Starts hiding against the nearest work-area edge.
+    fn hide_against_edge(&mut self, edge: autohide::Edge, rect: ScreenRect, area: ScreenRect) {
+        self.auto_hide_restore = Some(rect);
+        self.auto_hide_edge = Some(edge);
+        self.auto_hide_hidden = true;
+        if !self.topmost {
+            self.auto_hide_force_topmost = true;
+            (self.services.set_topmost)(true);
+        }
+        let target = hide_target(rect, area, edge);
+        let (x, y, width, height) = target.to_tuple();
+        (self.services.set_window_rect)(x, y, width, height, None);
+    }
+
+    fn auto_hide_tick(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        if !self.auto_hide_enabled {
+            if self.auto_hide_hidden {
+                self.restore_auto_hide();
+                return true;
+            }
+            return false;
+        }
+        if self.folding || !(self.services.window_shown)() {
+            return false;
+        }
+        if self.auto_hide_hidden {
+            let (Some(edge), Some(restore)) = (self.auto_hide_edge, self.auto_hide_restore) else {
+                return false;
+            };
+            let Some(area) = (self.services.work_area_at)(restore.center().0, restore.center().1)
+                .map(ScreenRect::from_tuple)
+            else {
+                return false;
+            };
+            if cursor_reveals(edge, restore, area, (self.services.cursor_position)()) {
+                self.restore_auto_hide();
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        if now < self.auto_hide_next_check {
+            return false;
+        }
+        self.auto_hide_next_check = now + AUTO_HIDE_CHECK;
+        if (self.services.mouse_buttons_down)() {
+            self.auto_hide_next_check = now + Duration::from_millis(450);
+            return false;
+        }
+        let Some(rect) = (self.services.window_rect)().map(ScreenRect::from_tuple) else {
+            return false;
+        };
+        let cursor = (self.services.cursor_position)();
+        if rect.contains(cursor.0, cursor.1) {
+            self.auto_hide_next_check = now + Duration::from_millis(450);
+            return false;
+        }
+        let Some(area) = (self.services.work_area_at)(rect.center().0, rect.center().1)
+            .map(ScreenRect::from_tuple)
+        else {
+            return false;
+        };
+        if let Some(edge) = nearest_edge(rect, area) {
+            self.hide_against_edge(edge, rect, area);
+            cx.notify();
+            return true;
+        }
+        self.restore_auto_hide_topmost();
+        false
+    }
+
+    fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.folding && !self.auto_hide_hidden {
+            let state = self.current_window_state(window);
+            let _ = self.store.persist_window(&state);
+            self.last_saved = state;
+        } else {
+            let _ = self.persist_flags_now();
+        }
+        let _ = self.store.save();
+        (self.services.remove_tray)();
+        window.remove_window();
+        cx.quit();
     }
 
     // -- hover magnification -----------------------------------------------
@@ -472,15 +877,27 @@ impl DeskNestView {
 
     fn on_grid_mouse_move(
         &mut self,
-        position: Point<Pixels>,
+        event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let position = event.position;
         let next = self.hover_point(position);
         if next != self.hover_cursor {
             self.hover_cursor = next;
             self.start_animation_if_needed(window, cx);
             cx.notify();
+        }
+        if self.press.is_some() && event.pressed_button != Some(MouseButton::Left) {
+            self.press = None;
+        }
+        let drag_id = self.press.as_ref().and_then(|press| {
+            let dx = (position.x - press.position.x).as_f32().abs();
+            let dy = (position.y - press.position.y).as_f32().abs();
+            (dx + dy >= DRAG_THRESHOLD).then(|| press.item_id.clone())
+        });
+        if let Some(item_id) = drag_id {
+            self.start_drag_out(&item_id, cx);
         }
     }
 
@@ -533,6 +950,8 @@ impl DeskNestView {
             .store
             .state
             .items_for_category(&self.current_category_id);
+        self.selected
+            .retain(|id| self.store.state.items.iter().any(|item| &item.id == id));
         self.icon_paths = self
             .items
             .iter()
@@ -552,10 +971,216 @@ impl DeskNestView {
             return;
         }
         self.current_category_id = category_id.to_owned();
+        self.selected.clear();
+        self.last_selected_id.clear();
+        self.press = None;
         self.rebuild_items(true);
         self.hover_cursor = None;
         self.saved_grid_offset = point(px(0.), px(0.));
         self.grid_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    // -- selection / drag-and-drop -----------------------------------------
+
+    fn on_tile_primary_down(
+        &mut self,
+        item_id: &str,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let order: Vec<String> = self.items.iter().map(|item| item.id.clone()).collect();
+        let control = event.modifiers.control;
+        let shift = event.modifiers.shift;
+        selection::apply_click(
+            &mut self.selected,
+            &mut self.last_selected_id,
+            &order,
+            item_id,
+            control,
+            shift,
+        );
+        self.press = Some(PressState {
+            item_id: item_id.to_owned(),
+            position: event.position,
+            suppress_click: control || shift,
+        });
+        cx.notify();
+    }
+
+    fn on_tile_primary_up(&mut self, item_id: &str, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let Some(press) = self.press.take() else {
+            return;
+        };
+        if press.item_id == item_id
+            && !press.suppress_click
+            && !event.modifiers.control
+            && !event.modifiers.shift
+        {
+            self.launch_item(item_id, cx);
+        }
+    }
+
+    fn on_tile_secondary_down(
+        &mut self,
+        item_id: &str,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selected.contains(item_id) {
+            if !event.modifiers.control {
+                self.selected.clear();
+            }
+            self.selected.insert(item_id.to_owned());
+            self.last_selected_id = item_id.to_owned();
+            cx.notify();
+        }
+        self.show_item_menu(event.position, window, cx);
+    }
+
+    /// Selected ids in grid order, including any selected item that is not in
+    /// the current view (moved / pinned away) so batch actions stay lossless.
+    fn selected_ids(&self) -> Vec<String> {
+        let order: Vec<String> = self.items.iter().map(|item| item.id.clone()).collect();
+        let mut ids = selection::ordered_ids(&order, &self.selected);
+        for id in &self.selected {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    fn start_drag_out(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if self.drag_in_progress {
+            return;
+        }
+        if !self.selected.contains(item_id) {
+            self.selected.clear();
+            self.selected.insert(item_id.to_owned());
+            self.last_selected_id = item_id.to_owned();
+        }
+        let ids = self.selected_ids();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for id in &ids {
+            let Some(item) = self.store.state.items.iter().find(|item| &item.id == id) else {
+                continue;
+            };
+            if let Some(path) = self.store.vault_path(item)
+                && path.exists()
+            {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            self.press = None;
+            self.show_toast("没有可拖出的文件".to_owned());
+            cx.notify();
+            return;
+        }
+        self.drag_in_progress = true;
+        self.press = None;
+        let drag = self.services.drag_files_out;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { drag(paths, false) })
+                .await;
+            let _ = this.update(cx, |view, cx| view.finish_drag_out(ids, outcome, cx));
+        })
+        .detach();
+    }
+
+    fn finish_drag_out(&mut self, ids: Vec<String>, outcome: DragOutcome, cx: &mut Context<Self>) {
+        self.drag_in_progress = false;
+        match outcome {
+            DragOutcome::Move => {
+                let warnings = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.finalize_external_move(&ids)
+                };
+                self.rebuild_items(false);
+                if let Some(warning) = warnings.first() {
+                    self.show_toast(warning.clone());
+                } else {
+                    self.show_toast(format!("已移出 {} 个图标", ids.len()));
+                }
+            }
+            DragOutcome::Copy => {
+                self.show_toast(format!("已复制 {} 个图标，桌匣中保留原项", ids.len()));
+            }
+            DragOutcome::Canceled => {}
+        }
+        cx.notify();
+    }
+
+    /// Imports files/folders dropped onto the dock into the current category.
+    fn import_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let existing: Vec<PathBuf> = paths.into_iter().filter(|path| path.exists()).collect();
+        if existing.is_empty() {
+            self.show_toast("只支持拖入本地文件或文件夹".to_owned());
+            cx.notify();
+            return;
+        }
+        let category = self.current_category_id.clone();
+        let result = {
+            let env = self.services.vault_env.as_ref();
+            let mut vault = Vault::new(&mut self.store, env);
+            let result = vault.import_paths(&existing, &category, false);
+            if category == "favorites" && !result.imported.is_empty() {
+                let ids: Vec<String> = result.imported.iter().map(|item| item.id.clone()).collect();
+                let _ = vault.move_items_to_category(&ids, "favorites");
+            }
+            result
+        };
+        for item in &result.imported {
+            let Some(path) = self.store.vault_path(item) else {
+                continue;
+            };
+            let file_name = format!("{}-v4.png", item.id);
+            let destination = self.store.icons_dir().join(&file_name);
+            if (self.services.ensure_icon)(&path, &destination) {
+                let relative = format!("icons/{file_name}");
+                if let Some(entry) = self.store.state.item_mut(&item.id) {
+                    entry.icon_cache_path = relative;
+                }
+            }
+        }
+        if !result.imported.is_empty() {
+            let _ = self.store.save();
+        }
+        self.rebuild_items(false);
+        if let Some(first) = result.failed.first() {
+            let extra = if result.failed.len() > 1 {
+                format!("，另有 {} 个失败", result.failed.len() - 1)
+            } else {
+                String::new()
+            };
+            self.show_toast(format!(
+                "已移入 {} 个；{}: {}{}",
+                result.imported.len(),
+                first.path,
+                first.message,
+                extra
+            ));
+        } else if !result.imported.is_empty() {
+            let copy_count = result
+                .imported
+                .iter()
+                .filter(|item| item.source_retained)
+                .count();
+            if copy_count > 0 {
+                self.show_toast(format!(
+                    "已收纳 {} 个图标（{} 个使用副本，桌面原图标保留）",
+                    result.imported.len(),
+                    copy_count
+                ));
+            } else {
+                self.show_toast(format!("已移入 {} 个图标", result.imported.len()));
+            }
+        }
         cx.notify();
     }
 
@@ -632,12 +1257,571 @@ impl DeskNestView {
 
     fn toggle_topmost(&mut self, cx: &mut Context<Self>) {
         self.topmost = !self.topmost;
-        (self.services.set_topmost)(self.topmost);
-        self.show_toast(if self.topmost {
-            "已置顶".to_owned()
+        (self.services.set_topmost)(self.topmost || self.auto_hide_force_topmost);
+        if self.persist_flags_now() {
+            self.show_toast(if self.topmost {
+                "已置顶".to_owned()
+            } else {
+                "已取消置顶".to_owned()
+            });
         } else {
-            "已取消置顶".to_owned()
+            self.show_toast("保存窗口状态失败".to_owned());
+        }
+        cx.notify();
+    }
+
+    // -- context menus ------------------------------------------------------
+
+    fn arrange_menu(category_id: &str) -> NativeMenu {
+        NativeMenu::new()
+            .menu(
+                "按名称",
+                Box::new(MenuCommand::Sort {
+                    category_id: category_id.to_owned(),
+                    mode: SortMode::Name,
+                }),
+            )
+            .menu(
+                "按类型",
+                Box::new(MenuCommand::Sort {
+                    category_id: category_id.to_owned(),
+                    mode: SortMode::Type,
+                }),
+            )
+            .menu(
+                "按添加时间",
+                Box::new(MenuCommand::Sort {
+                    category_id: category_id.to_owned(),
+                    mode: SortMode::Added,
+                }),
+            )
+    }
+
+    fn show_item_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.selected_ids();
+        let items: Vec<DockItem> = ids
+            .iter()
+            .filter_map(|id| {
+                self.store
+                    .state
+                    .items
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .cloned()
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        let mut menu = NativeMenu::new();
+        if ids.len() == 1 {
+            let item = &items[0];
+            menu = menu
+                .menu("打开", Box::new(MenuCommand::Open(item.id.clone())))
+                .menu(
+                    "编辑显示名称…",
+                    Box::new(MenuCommand::RenameItem(item.id.clone())),
+                )
+                .menu(
+                    "在仓库中显示",
+                    Box::new(MenuCommand::ShowInVault(item.id.clone())),
+                );
+            if item.pinned {
+                menu = menu.menu("从常用移除", Box::new(MenuCommand::Unpin(ids.clone())));
+            } else {
+                menu = menu.menu("固定到常用", Box::new(MenuCommand::Pin(ids.clone())));
+            }
+            if item.source_retained {
+                menu = menu.menu_with_disabled(
+                    "桌面原图标仍保留（当前为副本）",
+                    true,
+                    Box::new(MenuCommand::Noop),
+                );
+            }
+            menu = menu.separator();
+        } else {
+            if items.iter().any(|item| item.pinned) {
+                menu = menu.menu("从常用移除", Box::new(MenuCommand::Unpin(ids.clone())));
+            }
+            if items.iter().any(|item| !item.pinned) {
+                menu = menu.menu("固定到常用", Box::new(MenuCommand::Pin(ids.clone())));
+            }
+            menu = menu.separator();
+        }
+        let mut move_menu = NativeMenu::new();
+        for category in &self.store.state.categories {
+            let (label, disabled) = if category.id == "favorites" {
+                (
+                    "常用（固定）".to_owned(),
+                    items.iter().all(|item| item.pinned),
+                )
+            } else {
+                (
+                    category.name.clone(),
+                    items.iter().all(|item| item.category_id == category.id),
+                )
+            };
+            move_menu = move_menu.menu_with_disabled(
+                label,
+                disabled,
+                Box::new(MenuCommand::MoveTo {
+                    ids: ids.clone(),
+                    category_id: category.id.clone(),
+                }),
+            );
+        }
+        menu = menu
+            .submenu("移动到分类", move_menu)
+            .menu(
+                format!("移出到桌面（{}）", ids.len()),
+                Box::new(MenuCommand::Export(ids.clone())),
+            )
+            .menu(
+                format!("删除到回收站（{}）", ids.len()),
+                Box::new(MenuCommand::Delete(ids.clone())),
+            );
+        menu.show(position, window, cx);
+    }
+
+    fn show_grid_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let arrange = Self::arrange_menu(&self.current_category_id);
+        window.focus(&self.focus_handle, cx);
+        NativeMenu::new()
+            .submenu("自动排列", arrange)
+            .separator()
+            .menu("图标大小跟随桌面", Box::new(MenuCommand::ResetIconSize))
+            .show(position, window, cx);
+    }
+
+    fn show_category_menu(
+        &mut self,
+        category_id: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.state.category(category_id).is_none() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        if is_virtual_category(category_id) {
+            NativeMenu::new()
+                .menu_with_disabled("按使用频率自动排序", true, Box::new(MenuCommand::Noop))
+                .show(position, window, cx);
+            return;
+        }
+        let arrange = Self::arrange_menu(category_id);
+        let can_delete = self.store.state.categories.len() > 1;
+        NativeMenu::new()
+            .menu(
+                "重命名分类…",
+                Box::new(MenuCommand::RenameCategory(category_id.to_owned())),
+            )
+            .menu(
+                "更改颜色…",
+                Box::new(MenuCommand::ChangeCategoryColor(category_id.to_owned())),
+            )
+            .submenu("自动排列", arrange)
+            .menu(
+                "向左移动",
+                Box::new(MenuCommand::MoveCategory {
+                    category_id: category_id.to_owned(),
+                    delta: -1,
+                }),
+            )
+            .menu(
+                "向右移动",
+                Box::new(MenuCommand::MoveCategory {
+                    category_id: category_id.to_owned(),
+                    delta: 1,
+                }),
+            )
+            .separator()
+            .menu_with_disabled(
+                "删除分类…",
+                !can_delete,
+                Box::new(MenuCommand::DeleteCategory(category_id.to_owned())),
+            )
+            .show(position, window, cx);
+    }
+
+    // -- dialogs ------------------------------------------------------------
+
+    fn open_prompt(
+        &mut self,
+        kind: PromptKind,
+        initial: String,
+        placeholder: &'static str,
+        color_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(initial)
         });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_dialog(window, cx);
+                }
+            },
+        );
+        self.dialog = Some(Dialog::Prompt {
+            kind,
+            input: input.clone(),
+            color_index,
+            _subscription: subscription,
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn open_add_category_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let color_index = self.store.state.categories.len() % CATEGORY_COLORS.len();
+        self.open_prompt(
+            PromptKind::AddCategory,
+            String::new(),
+            "分类名称",
+            color_index,
+            window,
+            cx,
+        );
+    }
+
+    fn set_dialog_color(&mut self, index: usize, cx: &mut Context<Self>) {
+        match &mut self.dialog {
+            Some(Dialog::Prompt {
+                kind: PromptKind::AddCategory,
+                color_index,
+                ..
+            })
+            | Some(Dialog::ColorCategory { color_index, .. }) => {
+                *color_index = index % CATEGORY_COLORS.len();
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn set_dialog_target(&mut self, target: &str, cx: &mut Context<Self>) {
+        if let Some(Dialog::DeleteCategory { target_id, .. }) = &mut self.dialog {
+            *target_id = target.to_owned();
+        }
+        cx.notify();
+    }
+
+    fn confirm_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        match dialog {
+            Dialog::Prompt {
+                kind,
+                input,
+                color_index,
+                ..
+            } => {
+                let value = input.read(cx).value().to_string();
+                match kind {
+                    PromptKind::RenameItem { id } => {
+                        let result = {
+                            let env = self.services.vault_env.as_ref();
+                            let mut vault = Vault::new(&mut self.store, env);
+                            vault.rename_item(&id, value.trim())
+                        };
+                        match result {
+                            Ok(()) => self.rebuild_items(false),
+                            Err(err) => self.show_toast(err.to_string()),
+                        }
+                    }
+                    PromptKind::RenameCategory { id } => {
+                        let result = {
+                            let env = self.services.vault_env.as_ref();
+                            let mut vault = Vault::new(&mut self.store, env);
+                            vault.rename_category(&id, value.trim())
+                        };
+                        if let Err(err) = result {
+                            self.show_toast(err.to_string());
+                        }
+                    }
+                    PromptKind::AddCategory => {
+                        let color =
+                            format_hex_color(CATEGORY_COLORS[color_index % CATEGORY_COLORS.len()]);
+                        let result = {
+                            let env = self.services.vault_env.as_ref();
+                            let mut vault = Vault::new(&mut self.store, env);
+                            vault.add_category(value.trim(), &color)
+                        };
+                        match result {
+                            Ok(category) => {
+                                self.current_category_id = category.id;
+                                self.selected.clear();
+                                self.last_selected_id.clear();
+                                self.rebuild_items(true);
+                            }
+                            Err(err) => self.show_toast(err.to_string()),
+                        }
+                    }
+                }
+            }
+            Dialog::ColorCategory {
+                category_id,
+                color_index,
+            } => {
+                let color = format_hex_color(CATEGORY_COLORS[color_index % CATEGORY_COLORS.len()]);
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.set_category_color(&category_id, &color)
+                };
+                if let Err(err) = result {
+                    self.show_toast(err.to_string());
+                }
+            }
+            Dialog::DeleteCategory {
+                category_id,
+                target_id,
+            } => {
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.delete_category(&category_id, &target_id)
+                };
+                match result {
+                    Ok(()) => {
+                        self.current_category_id = target_id;
+                        self.selected.clear();
+                        self.last_selected_id.clear();
+                        self.rebuild_items(true);
+                    }
+                    Err(err) => self.show_toast(err.to_string()),
+                }
+            }
+            Dialog::DeleteItems { ids } => {
+                let (deleted, failed) = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.delete_to_recycle_bin(&ids)
+                };
+                self.selected.clear();
+                self.last_selected_id.clear();
+                self.rebuild_items(false);
+                if let Some(first) = failed.first() {
+                    self.show_toast(format!("已删除 {} 个；{}", deleted.len(), first.message));
+                } else {
+                    self.show_toast(format!("已删除 {} 个图标到回收站", deleted.len()));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // -- menu command dispatch ----------------------------------------------
+
+    fn on_menu_command(
+        &mut self,
+        command: MenuCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            MenuCommand::Open(id) => self.launch_item(&id, cx),
+            MenuCommand::RenameItem(id) => {
+                if let Some(item) = self
+                    .store
+                    .state
+                    .items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .cloned()
+                {
+                    self.open_prompt(
+                        PromptKind::RenameItem { id },
+                        item.display_name,
+                        "显示名称",
+                        0,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            MenuCommand::ShowInVault(id) => {
+                if let Some(item) = self.store.state.items.iter().find(|item| item.id == id)
+                    && let Some(path) = self.store.vault_path(item)
+                {
+                    (self.services.show_in_explorer)(&path);
+                }
+            }
+            MenuCommand::Pin(ids) => {
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.move_items_to_category(&ids, "favorites")
+                };
+                if let Err(err) = result {
+                    self.show_toast(err.to_string());
+                } else {
+                    self.rebuild_items(true);
+                    self.show_toast("已固定到常用".to_owned());
+                }
+            }
+            MenuCommand::Unpin(ids) => {
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.unpin_items(&ids)
+                };
+                if let Err(err) = result {
+                    self.show_toast(err.to_string());
+                } else {
+                    self.rebuild_items(true);
+                    self.show_toast("已从常用移除".to_owned());
+                }
+            }
+            MenuCommand::MoveTo { ids, category_id } => {
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.move_items_to_category(&ids, &category_id)
+                };
+                if let Err(err) = result {
+                    self.show_toast(err.to_string());
+                } else {
+                    self.selected.clear();
+                    self.last_selected_id.clear();
+                    self.rebuild_items(true);
+                }
+            }
+            MenuCommand::Export(ids) => {
+                let Some(destination) = self.services.vault_env.desktop_dirs().into_iter().next()
+                else {
+                    self.show_toast("找不到桌面目录".to_owned());
+                    cx.notify();
+                    return;
+                };
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.move_items_to(&ids, &destination, false, true)
+                };
+                match result {
+                    Ok(export) => {
+                        self.rebuild_items(false);
+                        if let Some(first) = export.failed.first() {
+                            self.show_toast(format!("移出失败：{}", first.message));
+                        } else {
+                            self.show_toast(format!("已移出 {} 个图标到桌面", export.moved.len()));
+                        }
+                    }
+                    Err(err) => self.show_toast(err.to_string()),
+                }
+            }
+            MenuCommand::Delete(ids) => {
+                self.dialog = Some(Dialog::DeleteItems { ids });
+                cx.notify();
+                return;
+            }
+            MenuCommand::Sort { category_id, mode } => {
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.sort_category(&category_id, mode)
+                };
+                match result {
+                    Ok(()) => {
+                        if category_id == self.current_category_id {
+                            self.rebuild_items(true);
+                        }
+                        self.show_toast(format!("已按{}自动排列", mode.label()));
+                    }
+                    Err(err) => self.show_toast(err.to_string()),
+                }
+            }
+            MenuCommand::MoveCategory { category_id, delta } => {
+                let result = {
+                    let env = self.services.vault_env.as_ref();
+                    let mut vault = Vault::new(&mut self.store, env);
+                    vault.move_category(&category_id, delta)
+                };
+                if let Err(err) = result {
+                    self.show_toast(err.to_string());
+                }
+            }
+            MenuCommand::RenameCategory(id) => {
+                if let Some(category) = self.store.state.category(&id).cloned() {
+                    self.open_prompt(
+                        PromptKind::RenameCategory { id },
+                        category.name,
+                        "分类名称",
+                        0,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            MenuCommand::ChangeCategoryColor(id) => {
+                if let Some(category) = self.store.state.category(&id) {
+                    let color_index = CATEGORY_COLORS
+                        .iter()
+                        .position(|color| {
+                            format_hex_color(*color).eq_ignore_ascii_case(&category.color)
+                        })
+                        .unwrap_or(0);
+                    self.dialog = Some(Dialog::ColorCategory {
+                        category_id: id,
+                        color_index,
+                    });
+                }
+            }
+            MenuCommand::DeleteCategory(id) => {
+                let Some(target_id) = self
+                    .store
+                    .state
+                    .categories
+                    .iter()
+                    .find(|category| category.id != id && !is_virtual_category(&category.id))
+                    .map(|category| category.id.clone())
+                else {
+                    self.show_toast("至少需要保留一个分类".to_owned());
+                    cx.notify();
+                    return;
+                };
+                self.dialog = Some(Dialog::DeleteCategory {
+                    category_id: id,
+                    target_id,
+                });
+            }
+            MenuCommand::ResetIconSize => {
+                self.icon_size_stored = 0;
+                self.saved_grid_offset = point(px(0.), px(0.));
+                self.grid_scroll.set_offset(point(px(0.), px(0.)));
+                self.springs = vec![Spring::default(); self.items.len()];
+                self.animating = false;
+                self.hover_cursor = None;
+                let icon = self.icon_px();
+                if !self.persist_flags_now() {
+                    self.show_toast("保存窗口状态失败".to_owned());
+                } else {
+                    self.show_toast(format!("图标大小已跟随桌面：{icon}px"));
+                }
+            }
+            MenuCommand::Noop => {}
+        }
         cx.notify();
     }
 
@@ -902,19 +2086,20 @@ impl DeskNestView {
             .min_h(px(0.))
             .overflow_hidden();
         if !self.sidebar_collapsed {
-            body = body.child(self.render_sidebar(cx));
+            body = body.child(self.render_sidebar(window, cx));
         }
         body = body.child(self.render_grid(window, cx));
         body = body.child(self.render_pomodoro(cx));
         body.into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
         for category in &self.store.state.categories {
             let selected = category.id == self.current_category_id;
             let id = category.id.clone();
             let click_id = id.clone();
+            let menu_id = id.clone();
             let glyph_color = if selected {
                 hex(TEXT_PRIMARY)
             } else {
@@ -949,6 +2134,13 @@ impl DeskNestView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.select_category(&click_id, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.show_category_menu(&menu_id, event.position, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         Icon::new(category_glyph(&id))
                             .with_size(px(18.))
@@ -1000,9 +2192,8 @@ impl DeskNestView {
                         .text_color(hex(TEXT_PRIMARY))
                         .border_color(white_alpha(0.045))
                 })
-                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.show_toast("新建分类暂未在 GPUI 版实现".to_owned());
-                    cx.notify();
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_add_category_dialog(window, cx);
                 }))
                 .tooltip(|window, cx| Tooltip::new("新建分类").build(window, cx))
                 .child("＋  新建分类")
@@ -1100,8 +2291,11 @@ impl DeskNestView {
             let missing = item.missing;
             let pinned = item.pinned;
             let retained = item.source_retained;
+            let selected = self.selected.contains(&item.id);
             let label = item.display_name.clone();
-            let click_id = item.id.clone();
+            let down_id = item.id.clone();
+            let up_id = item.id.clone();
+            let menu_id = item.id.clone();
             let path = self.icon_paths.get(index).cloned().flatten();
 
             let icon_element: AnyElement = match path {
@@ -1185,13 +2379,25 @@ impl DeskNestView {
                     .top(px(y))
                     .w(px(metrics.width))
                     .h(px(metrics.height))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
-                        let modifiers = event.modifiers();
-                        if modifiers.control || modifiers.shift {
-                            return;
-                        }
-                        this.launch_item(&click_id, cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.on_tile_primary_down(&down_id, event, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseUpEvent, _window, cx| {
+                            this.on_tile_primary_up(&up_id, event, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.on_tile_secondary_down(&menu_id, event, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
                             .absolute()
@@ -1200,7 +2406,9 @@ impl DeskNestView {
                             .w(px(metrics.width - 8.0))
                             .h(px(metrics.height - 8.0))
                             .rounded(px(13.))
-                            .bg(if hovered {
+                            .bg(if selected {
+                                hex(ACCENT).opacity(42.0 / 255.0)
+                            } else if hovered {
                                 white_alpha(12.0 / 255.0)
                             } else {
                                 transparent()
@@ -1249,8 +2457,14 @@ impl DeskNestView {
             .overflow_hidden()
             .block_mouse_except_scroll()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                this.on_grid_mouse_move(event.position, window, cx);
+                this.on_grid_mouse_move(event, window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.show_grid_menu(event.position, window, cx);
+                }),
+            )
             .child(
                 div()
                     .id("dock-grid")
@@ -1599,6 +2813,230 @@ impl DeskNestView {
                 .into_any_element(),
         )
     }
+
+    fn render_color_palette(&self, selected: usize, cx: &mut Context<Self>) -> AnyElement {
+        let mut swatches: Vec<AnyElement> = Vec::new();
+        for (index, color) in CATEGORY_COLORS.iter().enumerate() {
+            let chosen = index == selected;
+            swatches.push(
+                div()
+                    .id(SharedString::from(format!("dialog-color-{index}")))
+                    .occlude()
+                    .cursor_pointer()
+                    .size(px(28.))
+                    .rounded_full()
+                    .bg(hex(*color))
+                    .border_2()
+                    .border_color(if chosen {
+                        hex(TEXT_PRIMARY)
+                    } else {
+                        transparent()
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.set_dialog_color(index, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .h_flex()
+            .items_center()
+            .gap(px(10.))
+            .children(swatches)
+            .into_any_element()
+    }
+
+    fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.dialog.as_ref()?;
+        let (title, ok_label, body): (String, &'static str, AnyElement) = match dialog {
+            Dialog::Prompt {
+                kind,
+                input,
+                color_index,
+                ..
+            } => {
+                let (title, ok_label) = match kind {
+                    PromptKind::RenameItem { .. } => ("编辑显示名称".to_owned(), "保存"),
+                    PromptKind::RenameCategory { .. } => ("重命名分类".to_owned(), "保存"),
+                    PromptKind::AddCategory => ("新建分类".to_owned(), "创建"),
+                };
+                let mut body = div()
+                    .v_flex()
+                    .w_full()
+                    .gap(px(10.))
+                    .child(Input::new(input).small().w_full());
+                if matches!(kind, PromptKind::AddCategory) {
+                    body = body
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(hex(TEXT_SECONDARY))
+                                .child("分类颜色"),
+                        )
+                        .child(self.render_color_palette(*color_index, cx));
+                }
+                (title, ok_label, body.into_any_element())
+            }
+            Dialog::ColorCategory { color_index, .. } => (
+                "选择分类颜色".to_owned(),
+                "应用",
+                div()
+                    .v_flex()
+                    .w_full()
+                    .child(self.render_color_palette(*color_index, cx))
+                    .into_any_element(),
+            ),
+            Dialog::DeleteCategory {
+                category_id,
+                target_id,
+            } => {
+                let category_name = self
+                    .store
+                    .state
+                    .category(category_id)
+                    .map(|category| category.name.clone())
+                    .unwrap_or_default();
+                let mut rows: Vec<AnyElement> = Vec::new();
+                for category in &self.store.state.categories {
+                    if &category.id == category_id || is_virtual_category(&category.id) {
+                        continue;
+                    }
+                    let chosen = &category.id == target_id;
+                    let click_id = category.id.clone();
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("dialog-target-{}", category.id)))
+                            .occlude()
+                            .cursor_pointer()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(if chosen {
+                                hex(ACCENT).opacity(0.18)
+                            } else {
+                                transparent()
+                            })
+                            .hover(|style| style.bg(white_alpha(0.06)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.set_dialog_target(&click_id, cx);
+                            }))
+                            .child(div().size(px(8.)).rounded_full().bg(if chosen {
+                                hex(ACCENT)
+                            } else {
+                                white_alpha(0.25)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(hex(TEXT_PRIMARY))
+                                    .child(category.name.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                (
+                    "删除分类".to_owned(),
+                    "移动并删除",
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(relative(1.3))
+                                .text_color(hex(TEXT_SECONDARY))
+                                .child(format!("把「{category_name}」中的图标移动到：")),
+                        )
+                        .children(rows)
+                        .into_any_element(),
+                )
+            }
+            Dialog::DeleteItems { ids } => (
+                "删除到回收站".to_owned(),
+                "移到回收站",
+                div()
+                    .w_full()
+                    .text_size(px(13.))
+                    .line_height(relative(1.3))
+                    .text_color(hex(TEXT_SECONDARY))
+                    .child(format!("将 {} 个图标移到回收站？", ids.len()))
+                    .into_any_element(),
+            ),
+        };
+        Some(
+            div()
+                .id("dialog-backdrop")
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0.0, 0.0, 0.0, 0.55))
+                .occlude()
+                .child(
+                    div()
+                        .id("dialog-panel")
+                        .occlude()
+                        .w(px(420.))
+                        .max_w(px(500.))
+                        .v_flex()
+                        .gap(px(12.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(white_alpha(0.12))
+                        .bg(hex(0x25262B))
+                        .pt(px(16.))
+                        .pb(px(14.))
+                        .pl(px(18.))
+                        .pr(px(18.))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hex(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(body)
+                        .child(
+                            div()
+                                .h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("dialog-cancel")
+                                        .secondary()
+                                        .small()
+                                        .label("取消")
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _window, cx| {
+                                                this.dialog = None;
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("dialog-ok")
+                                        .primary()
+                                        .small()
+                                        .label(ok_label)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.confirm_dialog(window, cx);
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 /// A 24x24 title-bar button. `checked` paints the accent-tinted pill (pin /
@@ -1650,10 +3088,18 @@ impl Render for DeskNestView {
         self.saved_grid_offset = self.grid_scroll.offset();
         let folding = self.folding;
         div()
+            .id("desknest-root")
+            .track_focus(&self.focus_handle)
             .v_flex()
             .size_full()
             .relative()
             .overflow_hidden()
+            .on_action(cx.listener(|this, action: &MenuCommand, window, cx| {
+                this.on_menu_command(action.clone(), window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.import_external_paths(paths.paths().to_vec(), cx);
+            }))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(hex(WINDOW_BG_TOP), 0.),
@@ -1664,5 +3110,6 @@ impl Render for DeskNestView {
             .child(self.render_titlebar(cx))
             .when(!folding, |this| this.child(self.render_body(window, cx)))
             .when_some(self.render_toast(), |this, toast| this.child(toast))
+            .when_some(self.render_dialog(cx), |this, dialog| this.child(dialog))
     }
 }

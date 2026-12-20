@@ -14,16 +14,24 @@ use desknest_core::store::{Store, default_data_dir};
 use desknest_platform_win as platform;
 use desknest_ui::{DeskNestView, Services};
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const WINDOW_TITLE: &str = "桌匣 DeskNest (GPUI)";
 const APP_ID: &str = "desknest";
 
 fn main() {
+    // One dock per session. A second launch wakes the existing window and
+    // exits before touching the store; the mutex lives until process exit.
+    let Some(instance) = platform::acquire_single_instance() else {
+        platform::notify_existing_instance();
+        return;
+    };
+    std::mem::forget(instance);
+
     let data_dir = default_data_dir();
     eprintln!("DeskNest data dir: {}", data_dir.display());
-    let store = match Store::open(&data_dir) {
+    let mut store = match Store::open(&data_dir) {
         Ok(store) => store,
         Err(err) => {
             eprintln!(
@@ -34,6 +42,13 @@ fn main() {
         }
     };
     let saved = store.runtime_window();
+    store.state.window = saved.clone();
+    if store.state.autostart
+        && let Some(command) = platform::autostart_command()
+        && let Err(err) = platform::set_autostart(true, &command)
+    {
+        eprintln!("DeskNest: cannot refresh autostart command: {err}");
+    }
     eprintln!(
         "DeskNest: {} categories, {} items, window {:?}x{:?} at ({:?}, {:?})",
         store.state.categories.len(),
@@ -78,6 +93,7 @@ fn main() {
                     let hwnd = platform::hwnd_of(window);
                     if let Some(hwnd) = hwnd {
                         platform::install_frameless_resize(hwnd);
+                        platform::install_tray(hwnd);
                         // GPUI's placement leaves a frameless window a few
                         // pixels higher than requested; put the client area
                         // exactly on the fitted origin so save → restore is
@@ -88,6 +104,7 @@ fn main() {
                         }
                     }
                     let desktop_icon_size = platform::desktop_icon_size(48);
+                    let autostart_cmd = platform::autostart_command();
                     cx.new(|cx| {
                         DeskNestView::new(
                             store,
@@ -107,6 +124,53 @@ fn main() {
                                     }
                                 }),
                                 icon_base,
+                                vault_env: Box::new(platform::Win32VaultEnv),
+                                ensure_icon: Box::new(|source: &Path, dest: &Path| {
+                                    platform::extract_icon_png(source, dest)
+                                        || platform::write_placeholder_png(dest)
+                                }),
+                                drag_files_out: platform::drag_files_out,
+                                show_in_explorer: platform::show_in_explorer,
+                                hide_window: Box::new(move || {
+                                    if let Some(hwnd) = hwnd {
+                                        platform::hide_window(hwnd);
+                                    }
+                                }),
+                                show_window: Box::new(move || {
+                                    if let Some(hwnd) = hwnd {
+                                        platform::show_and_activate(hwnd);
+                                    }
+                                }),
+                                window_shown: Box::new(move || {
+                                    hwnd.is_some_and(platform::is_window_shown)
+                                }),
+                                window_rect: Box::new(move || {
+                                    hwnd.and_then(platform::window_rect).map(
+                                        |(left, top, right, bottom)| {
+                                            (left, top, right - left, bottom - top)
+                                        },
+                                    )
+                                }),
+                                set_window_rect: Box::new(move |x, y, width, height, topmost| {
+                                    if let Some(hwnd) = hwnd {
+                                        platform::set_window_rect(
+                                            hwnd, x, y, width, height, topmost,
+                                        );
+                                    }
+                                }),
+                                work_area_at: platform::work_area_at,
+                                cursor_position: platform::cursor_position,
+                                mouse_buttons_down: platform::mouse_buttons_down,
+                                take_tray_commands: platform::take_tray_commands,
+                                take_show_request: platform::take_show_request,
+                                update_tray: platform::update_tray_state,
+                                remove_tray: platform::remove_tray,
+                                set_autostart: Box::new(move |enabled| {
+                                    let command = autostart_cmd
+                                        .clone()
+                                        .ok_or_else(|| "无法获取 DeskNest 程序路径".to_owned())?;
+                                    platform::set_autostart(enabled, &command)
+                                }),
                             },
                             window,
                             cx,

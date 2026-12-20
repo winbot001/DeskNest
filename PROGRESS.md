@@ -1,7 +1,42 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> 下面最新一条记录的是 `7c8e09f` 之后的工作区改动；本轮补做了格式 / clippy 清理并归档提交。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、以及最新的第三批 UI 接线（见下）。
+
+## 2026-12-20 · GPUI 功能补齐第三批：托盘 / 自动隐藏 / 文件拖放 / 右键菜单 / 多选 / 单实例
+
+在 `4f2ce9e` 的 vault + Win32 底层上，本轮把这些能力真正接到 `crates/ui/src/lib.rs` 与 `apps/desknest/src/main.rs`（新增 `crates/ui/src/autohide.rs`、`selection.rs`、`menu.rs`）。
+
+### 新增 / 接线
+
+- **单实例**：`main` 最先 `acquire_single_instance()`；拿不到就 `notify_existing_instance()` 后退出（mutex guard `mem::forget` 存活至进程退出）。新窗口收到广播消息 → `take_show_request()` → `show_dock`（恢复自动隐藏、show/raise/activate）。
+- **托盘**：`install_tray(hwnd)`；`on_frame` 每 tick 取 `take_tray_commands()` 交给 `handle_tray_command`：显示/隐藏切换、置顶、开机启动、自动隐藏、常用数量（写 `favorites_limit` 并重建常用页）、打开数据目录、退出（落盘 → `remove_tray` → `window.remove_window` → `cx.quit`）。`sync_tray` 只在状态变化时 `update_tray_state`（visible 用 `is_window_shown` 实测）。
+- **边缘自动隐藏**：工作区边缘 12px 内触发；窗口移到隐藏目标，仅留 5px 触发条；鼠标键按下或光标在窗口内时不隐藏；原非置顶会在隐藏期临时置顶，恢复后还原。光标到对应边 5px 区域且位于恢复矩形跨度 ±6px 内时恢复。开关读写 `WindowState.auto_hide_enabled`；隐藏/换位期间不落盘错误几何。阈值/目标/显隐判定是纯函数（4 个单测）。
+- **拖入**：根视图 `.on_drop::<ExternalPaths>` → `import_external_paths`：`Vault::import_paths(..., copy_only=false)` 到当前分类（“常用”则导入后固定）；每项调 `ensure_icon`（`extract_icon_png`，失败回退 placeholder），写 `icons/<id>-v4.png` 缓存与 `icon_cache_path`，刷新；toast 提示移入/复制/失败。
+- **拖出**：tile 左键按下记录候选，grid 鼠标移动累计 ≥10 逻辑 px → `start_drag_out`：按当前网格顺序收集选中项的有效仓库路径，后台线程 `drag_files_out(paths, false)`（OLE `CF_HDROP`）。Copy → toast 提示保留；Move → `finalize_external_move` + 重建；Canceled 忽略。`drag_in_progress` 防重入。
+- **多选**：`selected: HashSet` + `selection.rs`。左键按下：Ctrl 切换、Shift 以 anchor 选中当前顺序闭区间（无 anchor 或 anchor 不可见时单选）、普通点击单选；Ctrl 优先于 Shift。选中 tile 用 accent 42/255 高亮。切分类清空，rebuild 时按现有 item 剪枝。6 个单测。
+- **右键菜单**（`menu.rs` 的 `MenuCommand` 手写 `Action`；native 菜单来自 `gpui_kit::component::native_menu::NativeMenu`）：
+  - 图标：打开、编辑显示名称、在仓库中显示、固定到常用 / 从常用移除（多选批量）、移动到分类子菜单（已在该类 / 已固定则禁用）、移出到桌面、删除到回收站（确认框）。
+  - 分类（虚拟“常用”只有禁用的“按使用频率自动排序”）：重命名、更改颜色、自动排列（名称 / 类型 / 添加时间）、向左 / 右移动、删除分类（选择承接分类）。
+  - 空白区：自动排列（当前分类）、图标大小跟随桌面（`icon_size=0` 并持久化）。
+  - 关键接线：菜单显示前 `window.focus(&focus_handle)`，根视图 `.track_focus(&focus_handle)`，根 `.on_action::<MenuCommand>` → `on_menu_command`。否则无焦点时 `dispatch_action` 从合成根节点开始，走不到普通元素上的 `on_action`。
+- **对话框**：`Dialog` 枚举 + 自绘模态 overlay：改图标名、改分类名（gpui-component `InputState` + 订阅 Enter）、新建分类（名称 + 6 色板 → `add_category`）、改分类颜色、删除分类（选承接分类）、删除到回收站确认。侧栏“新建分类”由占位 toast 改成真正打开对话框。
+- **持久化 / 启动**：`toggle_topmost`、自动隐藏开关、图标大小恢复用 `persist_flags_now` 立即落盘；启动时把 `store.state.window` 对齐 `runtime_window()`（旧的 `from_raw` 最小高度会把紧凑窗口写坏）；`autostart=true` 时刷新 HKCU Run 指向当前 exe。
+
+### 验证
+
+- `cargo fmt --all -- --check` 通过。
+- `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- `cargo test --workspace` 通过 **60**：app 3、core 38、platform-win 9、**ui 10**（新增 4 个 autohide + 6 个 selection）。
+- 实机 smoke（临时 data dir，debug 构建）：
+  - 单实例：隐藏窗口后启动第二个实例，第二个 51ms 退出（code 0），已有窗口恢复 visible，仍只有一个 DeskNest 进程。
+  - 托盘回调：向 dock 发 `WM_APP+1 / WM_LBUTTONUP` 第一次 `IsWindowVisible=False`，第二次 `True`。
+  - 自动隐藏：`auto_hide_enabled=true`、窗口 top=6 → 光标离开后 rect 移到 y=-606（只留 5px 条，IsWindowVisible 仍 true）；光标到顶部触发带后 rect 恢复。
+  - 图标右键：弹出原生菜单（打开 / 编辑显示名称… / 在仓库中显示 / 固定到常用 / 移动到分类 / 移出到桌面（1）/ 删除到回收站（1））；键盘选中后 `Pin` 命令执行，测试 data.json 的 WorkBots `pinned=true`。
+- 新建分类：模态渲染（输入框聚焦 + 6 个色块 + 取消/创建）；输入并点“创建”后 data.json categories 6→7（合成输入法导致测试名字乱码，属测试输入问题）。
+- 已用 `tools/build_portable.ps1` 重新打包：`dist\DeskNest\DeskNest.exe` 30,348,800 bytes，SHA-256 `E53482AC…6344D`；`dist\DeskNest-v0.2.0-win-portable.zip` 10,554,813 bytes，SHA-256 `B5A723EE…8C8F`。已启动 release 实例（PID 21796），并把测试期间临时指向 debug exe 的 HKCU Run\DeskNest 恢复为 `dist\DeskNest\DeskNest.exe`。
+- 未自动化验证真实 OS 拖入/拖出（OLE 交互需要真实鼠标）：已编译、纯逻辑有单测，拖放路径接到 GPUI `on_drop` / `drag_files_out`。
+- 仍未移植：网格内拖放排序、拖到侧栏分类、侧栏长按拖动排序、权限助手 / 管理员重启。
 
 ## 2026-12-20 · GPUI 移植第二批：vault 核心 + Win32 能力层（WIP，未接视图）
 
