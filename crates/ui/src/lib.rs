@@ -456,10 +456,16 @@ impl DeskNestView {
             dirty = true;
         }
         if (self.services.take_close_request)() {
-            if !(self.services.window_shown)() {
+            // WM_CLOSE can arrive while the dock is only a hidden auto-hide
+            // strip or hidden in the tray. Bring the real window (and its
+            // dialog) back on-screen instead of showing the prompt off-screen.
+            if self.auto_hide_hidden {
                 self.restore_auto_hide();
+            }
+            if !(self.services.window_shown)() {
                 (self.services.show_window)();
             }
+            self.ensure_dock_on_screen();
             self.dialog = Some(Dialog::CloseChoice);
             dirty = true;
         }
@@ -528,7 +534,7 @@ impl DeskNestView {
     /// Debounced persistence of position, size, zoom, sidebar and topmost.
     /// Returns `true` when a toast should be shown.
     fn update_window_state(&mut self, window: &mut Window, now: Instant) -> bool {
-        if self.folding || self.auto_hide_hidden {
+        if self.folding || self.auto_hide_hidden || !(self.services.window_shown)() {
             return false;
         }
         let candidate = self.current_window_state(window);
@@ -638,9 +644,35 @@ impl DeskNestView {
         }
     }
 
+    /// If the window was left fully off-screen (e.g. a stale auto-hide
+    /// geometry), move it to the centre of its current work area. A folded
+    /// titlebar (36 logical px) still counts as visible.
+    fn ensure_dock_on_screen(&mut self) {
+        let Some(rect) = (self.services.window_rect)().map(ScreenRect::from_tuple) else {
+            return;
+        };
+        let Some(area) =
+            (self.services.work_area_at)(rect.x + rect.width / 2, rect.y + rect.height / 2)
+                .map(ScreenRect::from_tuple)
+        else {
+            return;
+        };
+        let visible_width = rect.right().min(area.right()) - rect.x.max(area.x);
+        let visible_height = rect.bottom().min(area.bottom()) - rect.y.max(area.y);
+        if visible_width >= 120 && visible_height >= 30 {
+            return;
+        }
+        let width = rect.width.min(area.width);
+        let height = rect.height.min(area.height);
+        let x = area.x + (area.width - width) / 2;
+        let y = area.y + (area.height - height) / 2;
+        (self.services.set_window_rect)(x, y, width, height, None);
+    }
+
     fn show_dock(&mut self, cx: &mut Context<Self>) {
         self.restore_auto_hide();
         (self.services.show_window)();
+        self.ensure_dock_on_screen();
         self.auto_hide_next_check = Instant::now() + Duration::from_millis(600);
         self.sync_tray();
         cx.notify();

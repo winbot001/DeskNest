@@ -3,6 +3,21 @@
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
 > `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆、拖入文件修复、拖入图标/落点修复，以及跨盘真实移动修复（见下）。
 
+## 2026-12-20 · 修复“盒子没了 / 任务栏关闭直接进托盘”（隐藏后关闭确认不可见 + 隐藏几何被保存）
+
+- 用户反馈：托盘有图标但桌面盒子不见；点击任务栏关闭时像是直接进了托盘、没有确认。现场检查：进程 21612 的主窗口 `visible=False`，rect `255,-246,3045x251`，`data.json.window` 为 `x=177 y=-164 w=2015 h=160 auto_hide=false`；备份 `data.json.bak`（11:26:47）同一隐藏几何但 `auto_hide=true`。`y=-164` 是 `hide_target` 对 160 高窗口的自动隐藏目标，且与 `.tmp/data-before-gemini-migration.json`（11:19:52 的好快照 x343 y12 1897x237）相比 x/w/h 也被改过。结论：**自动隐藏/隐藏过程中的隐藏几何被写进了保存状态**，之后关闭窗口或从托盘显示时又按这个屏幕外位置走，用户既看不到盒子也看不到确认框。
+- 修复（`crates/ui/src/lib.rs`）：
+  - `update_window_state` 在 `!(services.window_shown)()` 时同样跳过持久化（原本只在 folding / auto_hide_hidden 时跳过），避免隐藏/托盘状态下把隐藏几何写盘。
+  - 新增 `ensure_dock_on_screen()`：读取物理 `window_rect` 与所在工作区，若可见交集 `<120×30` 物理像素（整窗在屏幕外），把窗口居中到工作区（尺寸 clamp 到工作区，不改尺寸）。`show_dock`（托盘显示 / 单实例唤起）调用它；关闭请求也调用。
+  - 关闭请求（`take_close_request` → `Dialog::CloseChoice`）现在先 `if auto_hide_hidden { restore_auto_hide() }`，再 `if !window_shown { show_window() }`，再 `ensure_dock_on_screen()`，最后设 dialog。这样任务栏关闭 / Alt+F4 即使发生在自动隐藏条或托盘里，也会先把窗口恢复到屏幕内再显示“最小化到托盘 / 退出程序”确认框。
+- 验证（debug + `.tmp/desknest-recover` 复制的真实 profile）：
+  - 用损坏几何（2015×160、y=-164、auto=false）启动 → 自动居中，`vis=True rect=397,924,3045x251`（屏幕内可见）。
+  - 托盘显示/隐藏（WM_APP 托盘切换）→ `vis=False`；此时发 `WM_CLOSE` → `vis=True`，截屏确认“关闭桌匣”对话框可见。
+  - auto_hide=true 且窗口顶边 y=1 的测试：启动 `504,2,2868x367` → 移开指针后自动隐藏成 `504,-362,...` → 发 `WM_CLOSE` → 窗口恢复 `504,2,...`，截屏确认确认框可见（`docs/close-autohidden-recovery.png`）。
+  - `fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
+- **真实数据修复**：`DeskNestData/data.json.window` 恢复到出问题前的好几何（x=343 y=12 width=1897 height=237，sidebar_collapsed=true，icon_size=32，sidebar_width=172，glass_opacity=65，topmost=false）；保留用户 11:29 关掉自动隐藏的选择 `auto_hide_enabled=false`。items 仍 57，Gemini 仍 `source_retained=false`、图标 30029 字节。损坏快照留在 `E:\AI_work\.tmp\data-corrupted-window.json`。
+- 重新打包并启动 release（PID 15288）；验证可见 `vis=True rect=504,18,2868x367`，MainWindowTitle=桌匣 DeskNest (GPUI)。exe SHA-256 `3280887917B1ABB9DCB4969659B3FD0721399B57D80410EC6179CD12586EBCA1`；zip SHA-256 `C8D27C7D237068CC0605CF418664EA849F24C2ED3274DD25B0DEAA422775491A`。
+
 ## 2026-12-20 · 发布 v0.2.0 公共 Release（免编译下载）
 
 - 仓库 `winbot001/DeskNest` 为 public；main 已推到 `86fc8f0`（docs: link the v0.2.0 portable release），代码修复在 `51eefec`。
