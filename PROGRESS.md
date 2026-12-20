@@ -1,7 +1,14 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、以及托盘可见性 / 关闭确认修复（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、以及磨砂玻璃生效设置（见下）。
+
+## 2026-12-20 · 磨砂玻璃真正生效：打开 Windows「透明效果」
+
+- 用户说“那就做磨砂玻璃”。复查发现 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\EnableTransparency = 0`：Windows 关闭「透明效果」时，DWM 的 Mica/Acrylic 会退化成纯色（之前截图里是均匀灰，并非接线没生效）。
+- 已把 `EnableTransparency` 设为 `1`，广播 `WM_SETTINGCHANGE / ImmersiveColorSet`，并重启 DeskNest（release PID 12324）；窗口立刻透出桌面壁纸的蓝 / 粉模糊渐变，`docs/theme-glass-acrylic.png` 已更新为真实生效后的截图。用单实例唤起把窗口显示出来供查看。
+- README 已补充：Acrylic 模糊需要 Windows 11 22H2 及以上，**且「设置 → 个性化 → 颜色 → 透明效果」要开启**；关闭透明效果或旧系统上只剩半透明 / 灰层，没有模糊。这台机器已开启并确认。
+- 代码无须变更（`7a887d9` 的 DWM Acrylic 接线与 `6bce506` 的关闭确认保持）；release 已是 6bce506 的打包产物。
 
 ## 2026-12-20 · 修复“没有托盘” + 关闭前询问（最小化到托盘 / 退出程序）
 
