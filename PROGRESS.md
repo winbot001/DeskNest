@@ -17,6 +17,7 @@
   - `fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）全过。
 - **真实数据修复**：`DeskNestData/data.json.window` 恢复到出问题前的好几何（x=343 y=12 width=1897 height=237，sidebar_collapsed=true，icon_size=32，sidebar_width=172，glass_opacity=65，topmost=false）；保留用户 11:29 关掉自动隐藏的选择 `auto_hide_enabled=false`。items 仍 57，Gemini 仍 `source_retained=false`、图标 30029 字节。损坏快照留在 `E:\AI_work\.tmp\data-corrupted-window.json`。
 - 重新打包并启动 release（PID 15288）；验证可见 `vis=True rect=504,18,2868x367`，MainWindowTitle=桌匣 DeskNest (GPUI)。exe SHA-256 `3280887917B1ABB9DCB4969659B3FD0721399B57D80410EC6179CD12586EBCA1`；zip SHA-256 `C8D27C7D237068CC0605CF418664EA849F24C2ED3274DD25B0DEAA422775491A`。
+- 附加验证“盒子里打不开程序”：在真实 release 上点击 Gemini 图标 → 真实 data.json 的 Gemini `launch_count 0→1`，`last_launched=2026-12-20T03:41:40Z`，前台窗口变为 Gemini（hwnd 787980），确认修复后的盒子单击能正常唤起程序。最终运行实例为 release PID 31172（修复代码，数据已恢复）。
 
 ## 2026-12-20 · 发布 v0.2.0 公共 Release（免编译下载）
 
@@ -24,6 +25,7 @@
 - 新建公开 Release **v0.2.0**（tag `v0.2.0` @ `51eefec`，非 draft / prerelease）：https://github.com/winbot001/DeskNest/releases/tag/v0.2.0 ，标题“DeskNest v0.2.0（GPUI / 磨砂玻璃便携版）”。
 - 附件 `DeskNest-v0.2.0-win-portable.zip`（10,682,771 字节）已上传，GitHub digest `sha256:9a9bde60830b3446a640bf204fc8de5ada6c798bfbdfa25d95019092db803c16` 与本地 zip 相同；API `releases/latest` 返回 v0.2.0；通过本地代理匿名 HEAD 下载最终 200、Content-Length 10,682,771。旧的 Python 版 v1.0.0 Release 继续保留。
 - README 顶部已加“下载最新版（免编译）”链接指向 v0.2.0，并补了一句当前 main @ 51eefec 包含的修复列表。
+- 后续在 `7290fe8` 修复后已更新：v0.2.0 Release 附件替换为新构建（10,683,128 字节，SHA-256 `c8d27c7d237068cc0605cf418664ea849f24c2ed3274dd25b0deaa422775491a`，exe SHA-256 `3280887917B1ABB9DCB4969659B3FD0721399B57D80410EC6179CD12586EBCA1`），release notes 更新为 7290fe8 并补上隐藏/恢复修复条目；README 顶部现在写的是 main @ 7290fe8。tag `v0.2.0` 一并移到 `7290fe8`（同一下载链接仍是 Latest 最新构建）。
 
 ## 2026-12-20 · 拖入后桌面源文件没跟着过去（跨盘回退成复制）+ Gemini 数据修复
 
