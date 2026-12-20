@@ -1,7 +1,16 @@
 # 桌匣 DeskNest — 进度交接
 
 > 版本 0.2.0（Rust / GPUI Kit 主干）。基线提交：`7c8e09f`（2026-12-20 00:31）。
-> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度，以及独立设置弹窗 / 透明度滑杆（见下）。
+> `7c8e09f` 之后依次为：`4f2ce9e`（vault / Win32 底层）、`e3eeb5b`（第二批记录）、`62be5db`（第三批 UI 接线）、磨砂玻璃主题、托盘可见性 / 关闭确认修复、磨砂玻璃生效设置、设置入口 / 玻璃不透明度、独立设置弹窗 / 透明度滑杆，以及拖入文件修复（见下）。
+
+## 2026-12-20 · 修复“图标拖不进去”（外部文件拖入无效）
+
+- **复现**：写了一个真实的 OLE 拖放源（borderless WinForms 窗口 → `DoDragDrop(DataObject(FileDrop), Copy)`，后台线程移动指针到桌匣网格并释放左键），测试 profile 为真实数据的副本。基线（HEAD `b4e293a` 源码编译的 debug，auto_hide 关闭）拖入 `sample.txt` 结果 `result=None`，items 56→56，源文件仍在；修复后同一操作 `result=Copy`，items 56→57，新项 `sample-drop.txt` 进入 `ai` 分类，源文件被移入 vault。
+- **根因**：GPUI 的 drop 在 MouseUp 时只触发 `hitbox.is_hovered(window)` 的 `on_drop`；而 `render_grid` 的 `dock-region` 上有 `.block_mouse_except_scroll()`（`BlockMouseExceptScroll`），`hit_test.hover_hitbox_count` 到此截止，祖先 root 的 `on_drop` hitbox 不在 hover 栈里，所以从来不会触发。侧栏分类行与“+ 新建分类”有 `.occlude()`（`BlockMouse`）同样会截断 root 的 drop hitbox。
+- **修复**：在 `dock-region`（blocking hitbox 自身）以及侧栏每个分类行、`cat-add` 行都挂 `.on_drop(cx.listener(|this, paths: &ExternalPaths, ...| this.import_external_paths(paths.paths().to_vec(), cx)))`；root 上的原有 `on_drop` 保留，作为标题栏 / 番茄钟面板等未被遮挡区域的兜底。导入到当前分类（与之前行为一致）。`crates/ui/src/lib.rs` 仅 +12 行。
+- **自动隐藏下也验证**：测试 profile `auto_hide_enabled=true` 时，先把真实 OLE 拖拽指针移到屏幕顶部已露出条（y≈3），桌匣自动展开；随后移到网格释放 → `result=Copy`，items 57→58，`sample3.txt` 导入 `ai`，源文件消失。说明自动隐藏不会阻止拖入（拖到顶部露出条即可）。
+- 验证通过：`fmt` / `clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（60 项）；release 重新打包并启动（见下）。
+- 已重新打包并启动 release（PID 40416）：`desknest.exe` SHA-256 `C46C6A7B100C8BC3145460B5B6036F1D67D2F91A7E120DBB9827033E8B143516`；zip SHA-256 `857318DB37CC41CD7541B57B0E20CB00B9004484E9914195B77AE092AEE6DCB0`。
 
 ## 2026-12-20 · 设置改为独立弹窗；玻璃透明度 0–100% 滑杆
 

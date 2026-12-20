@@ -2369,6 +2369,9 @@ impl DeskNestView {
                 div()
                     .id(SharedString::from(format!("cat-{id}")))
                     .occlude()
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                        this.import_external_paths(paths.paths().to_vec(), cx);
+                    }))
                     .cursor_pointer()
                     .h(px(38.))
                     .flex_shrink_0()
@@ -2428,6 +2431,9 @@ impl DeskNestView {
             div()
                 .id("cat-add")
                 .occlude()
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                    this.import_external_paths(paths.paths().to_vec(), cx);
+                }))
                 .cursor_pointer()
                 .h(px(38.))
                 .flex_shrink_0()
@@ -2710,6 +2716,12 @@ impl DeskNestView {
             .h_full()
             .overflow_hidden()
             .block_mouse_except_scroll()
+            // The dock region blocks mouse look-through for its children, so a
+            // drop listener on the root alone would never be hovered here.
+            // Keep the external-file drop target on this blocking hitbox too.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.import_external_paths(paths.paths().to_vec(), cx);
+            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.on_grid_mouse_move(event, window, cx);
             }))
